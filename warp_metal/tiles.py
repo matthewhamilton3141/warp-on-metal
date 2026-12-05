@@ -40,7 +40,9 @@ from . import headers
 
 NATIVE = headers.NATIVE
 # tuple.h: multi-dim tile offsets are wp::tuple_t (not in the core header set yet)
-TILE_FILES = ["tuple.h", "tile.h", "tile_reduce.h", "tile_scan.h", "tile_matmul.h"]
+# tile_radix_sort.h is left out: its CPU path sorts with malloc'd buffers and 64K-entry tables.
+TILE_FILES = ["tuple.h", "tile.h", "tile_fft.h", "tile_matmul.h", "tile_solve.h", "tile_cholesky.h", "tile_lu.h", "tile_ldlt.h",
+              "tile_reduce.h", "tile_scan.h"]
 ARENA_SLOT_BYTES = 4
 
 PRELUDE = r"""
@@ -155,8 +157,12 @@ def _qualify_tile(line: str, name: str) -> str:
     code = code.replace("operator()(const T& a, const T& b) const", "operator()(T a, T b) const")
 
     code = re.sub(r"\bthread\b", "thread_", code)  # Warp names locals `thread`; it is a Metal keyword
+    # ... and `half` (e.g. the FFT butterfly span), a Metal type name; uses as a type (`half x`, `half(`,
+    # `<half>`) are left alone and dropped with the other fp16 code
+    code = re.sub(r"\bhalf\b(?!\s+[A-Za-z_]|\s*[(>,])", "half_", code)
     code = RVALUE_REF.sub(" thread&&", code)
     code = re.sub(r"(?<=\))&(?= \w+[,)]?\s*$)", " thread&", code)  # `decltype(...)& adj_x,` parameters
+    code = re.sub(r"(?<=[\w>])&\s*$", " thread&", code)  # return type split from its function name: `TileOut&`
     # static constexpr arrays inside structs live in the constant address space
     code = re.sub(r"^(\s+)static constexpr (?!constant)(\w+ \w+\[)", r"\1static constexpr constant \2", code)
     # pointers into the shared arena: threadgroup. headers.qualify() makes bare pointers `device`,
@@ -251,6 +257,56 @@ SCRATCH_PER_LANE = 64 + 1 + 3
 SCRATCH_FIXED = 256
 
 
+# wp::tile_sort for Metal. Warp's CPU sort runs on one lane (serial bitonic, or radix with malloc'd
+# scratch); this is a cooperative bitonic network over the shared tiles instead. It uses the variant in
+# which every comparator is ascending ("flip" step, then half-cleaners), so the virtual padding up to the
+# next power of two behaves as +inf and never moves into range: any length works. Not stable.
+TILE_SORT = r"""
+namespace wp {
+template <typename TileK, typename TileV>
+inline void tile_sort(thread TileK& t, thread TileV& t2, int start, int length)
+{
+    using K = typename TileK::Type;
+    using V = typename TileV::Type;
+    WP_TILE_SYNC();
+    int P = 1;
+    while (P < length)
+        P <<= 1;
+    for (int k = 2; k <= P; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = WP_TILE_THREAD_IDX; i < (P >> 1); i += WP_TILE_BLOCK_DIM) {
+                int a, b;
+                if (j == (k >> 1)) {  // flip: position p of each k-block against k-1-p
+                    const int p = i % j;
+                    a = (i / j) * k + p;
+                    b = (i / j) * k + k - 1 - p;
+                } else {  // half-cleaner: a against a+j
+                    a = (i / j) * 2 * j + (i % j);
+                    b = a + j;
+                }
+                if (b < length) {
+                    K ka = t.data(start + a), kb = t.data(start + b);
+                    if (kb < ka) {
+                        t.data(start + a) = kb;
+                        t.data(start + b) = ka;
+                        V va = t2.data(start + a);
+                        t2.data(start + a) = t2.data(start + b);
+                        t2.data(start + b) = va;
+                    }
+                }
+            }
+            WP_TILE_SYNC();
+        }
+    }
+}
+template <typename TileK, typename TileV> inline void tile_sort(thread TileK& t, thread TileV& t2)
+{
+    tile_sort(t, t2, 0, int(TileK::Layout::Shape::size()));
+}
+}  // namespace wp
+"""
+
+
 def arena_bytes(block_dim: int, shared_bytes: int, limit: int | None = None) -> int:
     """Threadgroup memory a tile launch needs: allocator slots + the kernel's tiles + temporary scratch.
     Raises if the slots and tiles alone exceed `limit`; the scratch headroom is clipped to fit."""
@@ -279,5 +335,5 @@ def build_tile_header() -> str:
         body = headers.filter_chunks(text, stats)
         DROPPED[:] = headers.DROPPED[before:]
         del headers.DROPPED[before:]
-        _TILE_HEADER = PRELUDE + _pointers_to_threadgroup(body)
+        _TILE_HEADER = PRELUDE + _pointers_to_threadgroup(body) + TILE_SORT
     return _TILE_HEADER
