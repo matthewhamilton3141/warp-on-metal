@@ -384,6 +384,110 @@ inline void scalar_matmul(thread const StorageA& A, thread const StorageB& B, th
 }  // namespace wp
 """
 
+# Register-resident matmul accumulator (static data members: Metal puts them in `constant`). codegen._register_accumulators rewrites a loop whose output tile C
+# is only ever the target of tile_matmul_acc(.., A, B, C, 1, 1): C is loaded into simdgroup registers
+# before the loop (load), each call multiplies into them (mma), and C is written back after the loop
+# (store). Warp's tile_matmul_acc instead reads and writes C in threadgroup memory on every call, with
+# two barriers, which costs as much as the multiply when the K-tile is small. Each simdgroup holds the
+# same 8x8 blocks wpm_simd_matmul would give it. Shapes or types the fast path can't take leave it inert.
+WPM_REG_ACC = r"""
+namespace wp {
+template <typename X> struct wpm_is_shared { static constexpr constant bool value = false; };
+template <typename T, typename L, bool O> struct wpm_is_shared<tile_shared_t<T, L, O>> { static constexpr constant bool value = true; };
+
+template <typename TileA, typename TileB> constexpr bool wpm_acc_ab_ok()
+{
+    using LA = typename TileA::Layout;
+    using LB = typename TileB::Layout;
+    return wpm_is_shared<TileA>::value && wpm_is_shared<TileB>::value
+        && metal::is_same<typename TileA::Type, float>::value && metal::is_same<typename TileB::Type, float>::value
+        && LA::Shape::dim(1) % 8 == 0 && partitioned_gemm::wpm_mm_kind<LA>() != 0 && partitioned_gemm::wpm_mm_kind<LB>() != 0;
+}
+
+// TileA0 / TileB0: operands of the loop's first call. If they can't take the fast path, the accumulator is
+// inert (no load/store) and every call is Warp's tile_matmul_acc, unchanged.
+template <typename TileC, typename TileA0, typename TileB0> struct wpm_acc_t {
+    using L = typename TileC::Layout;
+    static constexpr constant int M = L::Shape::dim(0), N = L::Shape::dim(1);
+    static constexpr constant bool shape_ok = wpm_is_shared<TileC>::value && metal::is_same<typename TileC::Type, float>::value
+        && M % 8 == 0 && N % 8 == 0 && partitioned_gemm::wpm_mm_kind<L>() != 0 && WP_TILE_BLOCK_DIM % 32 == 0;
+    static constexpr constant int BM = M >= 8 ? M / 8 : 1, BN = N >= 8 ? N / 8 : 1, NSG = WP_TILE_BLOCK_DIM >= 32 ? WP_TILE_BLOCK_DIM / 32 : 1;
+    static constexpr constant int RU = partitioned_gemm::wpm_mm_pick(BM, BN, NSG) / 8, RV = partitioned_gemm::wpm_mm_pick(BM, BN, NSG) % 8;
+    static constexpr constant int GN = BN / RV, G = (BM / RU) * GN, ROUNDS = (G + NSG - 1) / NSG;
+    // at most 16 8x8 fragments (32 floats) per thread, or registers spill
+    static constexpr constant bool ok = shape_ok && ROUNDS * RU * RV <= 16 && wpm_acc_ab_ok<TileA0, TileB0>();
+    metal::simdgroup_float8x8 acc[ok ? ROUNDS : 1][ok ? RU : 1][ok ? RV : 1];
+
+    inline int group(int r) const { return int(__metal_get_simdgroup_index_in_threadgroup(uint())) + r * NSG; }
+
+    inline void load(thread TileC& C)
+    {
+        if constexpr (ok) {
+            WP_TILE_SYNC();  // C's last writer may be another simdgroup (tile_zeros, a load)
+            for (int r = 0; r < ROUNDS; ++r) {
+                const int g = group(r);
+                if (g >= G) break;
+                const int bi = (g / GN) * RU, bj = (g % GN) * RV;
+                for (int u = 0; u < RU; ++u)
+                    for (int v = 0; v < RV; ++v)
+                        partitioned_gemm::wpm_mm_load<L>(acc[r][u][v], C.data.ptr, (bi + u) * 8, (bj + v) * 8);
+            }
+        }
+    }
+
+    inline void store(thread TileC& C)
+    {
+        if constexpr (ok) {
+            WP_TILE_SYNC();  // nobody may still be reading C (it isn't read in the loop, but be safe at exit)
+            for (int r = 0; r < ROUNDS; ++r) {
+                const int g = group(r);
+                if (g >= G) break;
+                const int bi = (g / GN) * RU, bj = (g % GN) * RV;
+                for (int u = 0; u < RU; ++u)
+                    for (int v = 0; v < RV; ++v)
+                        partitioned_gemm::wpm_mm_store<L>(acc[r][u][v], C.data.ptr, (bi + u) * 8, (bj + v) * 8);
+            }
+            C.initialized = true;
+            WP_TILE_SYNC();
+        }
+    }
+
+    template <typename Fwd, typename AdjA, typename AdjB, typename TileA, typename TileB, typename Alpha, typename Beta>
+    inline void mma(Fwd f, AdjA fa, AdjB fb, thread TileA& A, thread TileB& B, thread TileC& C, thread Alpha& alpha, thread Beta& beta)
+    {
+        using LA = typename TileA::Layout;
+        using LB = typename TileB::Layout;
+        constexpr int K = LA::Shape::dim(1);
+        if constexpr (ok && wpm_acc_ab_ok<TileA, TileB>()) {
+            // A and B were written by tile loads, which end with a barrier; C is private to each simdgroup
+            for (int r = 0; r < ROUNDS; ++r) {
+                const int g = group(r);
+                if (g >= G) break;
+                const int bi = (g / GN) * RU, bj = (g % GN) * RV;
+                for (int k = 0; k < K; k += 8) {
+                    metal::simdgroup_float8x8 ma[RU], mb[RV];
+                    for (int u = 0; u < RU; ++u)
+                        partitioned_gemm::wpm_mm_load<LA>(ma[u], A.data.ptr, (bi + u) * 8, k);
+                    for (int v = 0; v < RV; ++v)
+                        partitioned_gemm::wpm_mm_load<LB>(mb[v], B.data.ptr, k, (bj + v) * 8);
+                    for (int u = 0; u < RU; ++u)
+                        for (int v = 0; v < RV; ++v)
+                            metal::simdgroup_multiply_accumulate(acc[r][u][v], ma[u], mb[v], acc[r][u][v]);
+                }
+            }
+            // the next tile load overwrites A and B: it waits at its own leading barrier (initialized tiles)
+        } else if constexpr (ok) {  // a later call whose operands can't: flush, run Warp's, reload
+            store(C);
+            tile_matmul_acc(f, fa, fb, A, B, C, alpha, beta);
+            load(C);
+        } else {
+            tile_matmul_acc(f, fa, fb, A, B, C, alpha, beta);
+        }
+    }
+};
+}  // namespace wp
+"""
+
 # wp::tile_sort for Metal. Warp's CPU sort runs on one lane (serial bitonic, or radix with malloc'd
 # scratch); this is a cooperative bitonic network over the shared tiles instead. It uses the variant in
 # which every comparator is ascending ("flip" step, then half-cleaners), so the virtual padding up to the
@@ -515,5 +619,5 @@ def build_tile_header() -> str:
         body = _pointers_to_threadgroup(body)
         # SIMD_MATMUL is already MSL: splice it in after the conversion passes
         body = body.replace(WPM_SIMD_MATMUL_MARKER, "}  // namespace wp\n" + SIMD_MATMUL + "\nnamespace wp {\n", 1)
-        _TILE_HEADER = PRELUDE + body + TILE_SORT
+        _TILE_HEADER = PRELUDE + body + TILE_SORT + WPM_REG_ACC
     return _TILE_HEADER

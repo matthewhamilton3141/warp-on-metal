@@ -222,3 +222,74 @@ def test_install_routes_launch_tiled():
         wm.uninstall()
     wm.synchronize()
     np.testing.assert_allclose(out.numpy(), a.numpy() * 2 + 1, rtol=1e-6)
+
+
+# Register-resident accumulators (codegen._register_accumulators): which loops get the rewrite, and that
+# rewritten or not, the result matches numpy.
+RT, RK = 32, 16
+
+
+@wp.kernel(module="unique")
+def _acc_two_calls_break(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C: wp.array2d(dtype=float), stop: int):
+    i, j = wp.tid()
+    acc = wp.tile_zeros(shape=(RT, RT), dtype=float)
+    for k in range(A.shape[1] // RK):
+        if k == stop:
+            break
+        a = wp.tile_load(A, shape=(RT, RK), offset=(i * RT, k * RK))
+        b = wp.tile_load(B, shape=(RK, RT), offset=(k * RK, j * RT))
+        wp.tile_matmul(a, b, acc)
+        wp.tile_matmul(a, b, acc)
+    wp.tile_store(C, acc, offset=(i * RT, j * RT))
+
+
+@wp.kernel(module="unique")
+def _acc_read_in_loop(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C: wp.array2d(dtype=float), stop: int):
+    i, j = wp.tid()
+    acc = wp.tile_zeros(shape=(RT, RT), dtype=float)
+    for k in range(A.shape[1] // RK):
+        a = wp.tile_load(A, shape=(RT, RK), offset=(i * RT, k * RK))
+        b = wp.tile_load(B, shape=(RK, RT), offset=(k * RK, j * RT))
+        wp.tile_matmul(a, b, acc)
+        if k == stop:
+            wp.tile_store(C, acc, offset=(i * RT, j * RT))  # partial sum: C is read inside the loop
+
+
+@wp.kernel(module="unique")
+def _acc_alpha(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C: wp.array2d(dtype=float), stop: int):
+    i, j = wp.tid()
+    acc = wp.tile_zeros(shape=(RT, RT), dtype=float)
+    for k in range(A.shape[1] // RK):
+        a = wp.tile_load(A, shape=(RT, RK), offset=(i * RT, k * RK))
+        b = wp.tile_load(B, shape=(RK, RT), offset=(k * RK, j * RT))
+        wp.tile_matmul(a, b, acc, alpha=0.5)
+    wp.tile_store(C, acc, offset=(i * RT, j * RT))
+
+
+@wp.kernel(module="unique")
+def _acc_nested(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C: wp.array2d(dtype=float), stop: int):
+    i, j = wp.tid()
+    acc = wp.tile_zeros(shape=(RT, RT), dtype=float)
+    for k in range(A.shape[1] // (2 * RK)):
+        for h in range(2):
+            a = wp.tile_load(A, shape=(RT, RK), offset=(i * RT, (2 * k + h) * RK))
+            b = wp.tile_load(B, shape=(RK, RT), offset=((2 * k + h) * RK, j * RT))
+            wp.tile_matmul(a, b, acc)
+    wp.tile_store(C, acc, offset=(i * RT, j * RT))
+
+
+@pytest.mark.parametrize("kernel,rewritten,expect", [
+    (_acc_two_calls_break, True, lambda A, B, s: 2 * A[:, :s * RK] @ B[:s * RK]),
+    (_acc_read_in_loop, False, lambda A, B, s: A[:, :(s + 1) * RK] @ B[:(s + 1) * RK]),
+    (_acc_alpha, False, lambda A, B, s: 0.5 * A @ B),
+    (_acc_nested, True, lambda A, B, s: A @ B),
+])
+def test_matmul_register_accumulator(kernel, rewritten, expect):
+    M, N, K, stop = 2 * RT, 3 * RT, 6 * RK, 3
+    A = rng.standard_normal((M, K)).astype(np.float32)
+    B = rng.standard_normal((K, N)).astype(np.float32)
+    mA, mB, mC = wm.from_numpy(A, wp.float32), wm.from_numpy(B, wp.float32), wm.zeros((M, N), wp.float32)
+    wm.launch_tiled(kernel, (M // RT, N // RT), [mA, mB, mC, stop], block_dim=128)
+    wm.synchronize()
+    assert (".mma(" in runtime._pipeline(kernel, 128).msl) == rewritten  # only rewritten kernels call .mma(
+    np.testing.assert_allclose(mC.numpy(), expect(A, B, stop), rtol=1e-4, atol=1e-4)

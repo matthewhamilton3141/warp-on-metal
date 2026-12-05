@@ -140,6 +140,63 @@ def _structure_gotos(fn: str) -> str:
     return "\n".join(out)
 
 
+MATMUL_ACC_RE = re.compile(r"^(\s*)wp::tile_matmul_acc\(([^;()]*)\);\s*$")
+
+
+def _register_accumulators(fn: str) -> str:
+    """Keep a matmul accumulator in simdgroup registers across a loop (see tiles.WPM_REG_ACC).
+
+    Applies to `wp::tile_matmul_acc(f, fa, fb, A, B, C, alpha, beta);` statements in a forward kernel
+    when, in the innermost `while (true)` loop around them, C appears only as the C argument of such
+    calls, alpha and beta are the constant 1, and the loop has no `return` (the write-back sits after
+    the loop, which every `break` reaches). Anything else is left as Warp generated it."""
+    if "_cuda_kernel_forward(" not in fn or "wp::tile_matmul_acc(" not in fn or "_wp_goto" in fn:
+        return fn
+    lines = fn.split("\n")
+    spans, open_, depth = [], [], 0
+    for i, l in enumerate(lines):
+        code = l.split("//")[0]
+        if code.strip() == "while (true) {":
+            open_.append((i, depth))
+        depth += code.count("{") - code.count("}")
+        while open_ and open_[-1][0] != i and depth == open_[-1][1]:
+            spans.append((open_.pop()[0], i))
+    ones = set(re.findall(r"const [\w:]+ (var_\w+) = 1(?:\.0*)?f?;", fn))
+    groups: dict[tuple, list[int]] = {}
+    for j, l in enumerate(lines):
+        m = MATMUL_ACC_RE.match(l)
+        if not m:
+            continue
+        args = [a.strip() for a in m.group(2).split(",")]
+        if len(args) != 8 or args[6] not in ones or args[7] not in ones:
+            continue
+        inner = [s for s in spans if s[0] < j < s[1]]
+        if inner:
+            span = max(inner)  # innermost: the latest start
+            groups.setdefault((span, args[5]), []).append(j)
+    edits: dict[int, tuple[str, str]] = {}  # line -> (text before, replacement)
+    for ((s, e), c), calls in groups.items():
+        body = lines[s + 1:e]
+        uses = [k for k, l in enumerate(body, s + 1) if re.search(rf"\b{c}\b", l.split("//")[0])]
+        if uses != calls or any(re.search(r"\breturn\b", l.split("//")[0]) for l in body) or s in edits or e in edits:
+            continue
+        args_ok = all(c not in [a.strip() for a in MATMUL_ACC_RE.match(lines[k]).group(2).split(",")][:5] for k in calls)
+        if not args_ok:
+            continue
+        indent = lines[s][: len(lines[s]) - len(lines[s].lstrip())]
+        acc = f"wpm_acc_{c}"
+        a0, b0 = [a.strip() for a in MATMUL_ACC_RE.match(lines[calls[0]]).group(2).split(",")][3:5]
+        edits[s] = (f"{indent}wp::wpm_acc_t<decltype({c}), decltype({a0}), decltype({b0})> {acc};  // matmul accumulator in registers\n"
+                    f"{indent}{acc}.load({c});\n", lines[s])
+        edits[e] = ("", f"{lines[e]}\n{indent}{acc}.store({c});")
+        for k in calls:
+            m = MATMUL_ACC_RE.match(lines[k])
+            edits[k] = ("", f"{m.group(1)}{acc}.mma({m.group(2)});")
+    if not edits:
+        return fn
+    return "\n".join(edits[i][0] + edits[i][1] if i in edits else l for i, l in enumerate(lines))
+
+
 GEN_STRUCT_RE = re.compile(r"^struct (\w+)\n\{(.*?)^\};", re.M | re.S)
 UNINIT_LOCAL_RE = re.compile(r"^(\s+)(?!return\b|const\b|static\b)((?:device |thread )?[\w:]+(?:<[^;=(){}]*>)?\s*\**)\s*((?:var|adj)_\w+);$", re.M)
 FP64_RE = re.compile(r"\bwp::float64\b")
@@ -220,4 +277,6 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     gen = UNINIT_LOCAL_RE.sub(r"\1\2 \3 = {};", gen)
     gen = _rewrite_loops(gen)
     gen = "".join(_structure_gotos(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
+    if "tile_matmul_acc(" in gen:
+        gen = "".join(_register_accumulators(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
     return head + gen, kernels
