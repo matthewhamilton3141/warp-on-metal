@@ -20,7 +20,9 @@ REF = re.compile(r"(?<!device)(?<=[\w>\]])&(?=[\s)>,])")       # T& x  -> T thre
 PTR = re.compile(r"(?<=[\w>\]])\*(?=[\s)>,])")      # T* x  -> T device* x
 
 CONST_REF = re.compile(r"(\bconst\s+[\w:]+(?:<[^;(){}]*?>)?) thread&\s*(?=\w)")
-ELEMENT_REF = re.compile(r"(?<!const )(?<![\w:])(T|Type)&(?=[\s)>,])")  # array.h: T& is an element in device memory
+# array.h: a non-const T& is an array element in device memory, except adjoint outputs (`T& adj_value`,
+# `T& adj_compare`), which are the caller's thread-local accumulators.
+ELEMENT_REF = re.compile(r"(?<!const )(?<![\w:])(T|Type)&(?=[\s)>,])(?!\s*adj_)")
 
 def qualify(line: str, name: str = "") -> str:
     code, sep, comment = line.partition("//")
@@ -39,7 +41,10 @@ def qualify(line: str, name: str = "") -> str:
     # space; Metal inlines everything, so the copy is free.
     # ...except accessors that return a const reference (`const vec& v_vec(const spatial_vector&)`): they
     # come paired with a non-const overload, and a by-value parameter would make the pair ambiguous.
-    if not re.search(r"\bconst [\w:<>, ]+ thread& \w+\(", code):
+    # ...and copy constructors (`tile_shared_t(const tile_shared_t& other)`), which C++ requires by reference.
+    # Not in tile headers: they pass tiles by const ref on purpose (copying an owning shared tile is a
+    # static_assert, and by-value overloads of to_tile() become ambiguous).
+    if not name.startswith("tile") and not re.search(r"\bconst [\w:<>, ]+ thread& \w+\(|\b(\w+)\s*\(const \1 thread&", code):
         code = CONST_REF.sub(r"\1 ", code)
     code = re.sub(r"(?<=[\w>])(&&?)\.\.\.", r" thread\1...", code)  # parameter packs: T&... / T&&...
     code = PTR.sub(" __WPM_AS__*" if name in MATH_HEADERS else " device*", code)
@@ -67,12 +72,14 @@ def qualify(line: str, name: str = "") -> str:
     return code + sep + comment
 
 # Dropped wherever they appear in code (comments are stripped first): types and constructs Metal lacks.
-# goto: Metal forbids it; in the headers it only appears in hand-written adjoints (backward pass is off).
+# goto: Metal forbids it. Adjoints pasted from Warp's codegen (`goto labelK` for early returns) are
+# rewritten structurally first (see filter_chunks); anything still using goto after that is dropped.
 DROP = re.compile(r"\bgoto\b|\bhalf\b|float16|bfloat16|__device__|asm\s*\(|__nv_|__half|llabs|fixedarray_t|print\(u?long \w+(, u?long \w+)?\)")
 # fp64: Apple GPUs have none. A declaration whose *signature* uses it is dropped (its float overload
 # remains); fp64 *locals* inside a body (e.g. the 4x4 inverse's accumulators) are rewritten to float.
 FP64 = re.compile(r"\bdouble\b|\bfloat64\b|\b(?:vec[234]|mat(?:22|33|44)|quat|transform|spatial_vector|spatial_matrix)d\b")
 COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+GOTO_LABEL = re.compile(r"\bgoto label\d+;")
 
 def chunks(text: str):
     """Split C++ into top-level declarations by brace depth (good enough for Warp's style)."""
@@ -153,6 +160,13 @@ def filter_chunks(text: str, stats) -> str:
         if c.lstrip().startswith("#") or re.match(r"\s*(namespace\s+\w+\s*\{|\}\s*//)", c):
             out.append((c, "")); continue
         code = COMMENT.sub("", c)
+        if GOTO_LABEL.search(code):  # e.g. adj_closest_point_to_triangle (intersect.h), generated-code layout
+            from .codegen import _structure_gotos
+            try:
+                c = _structure_gotos(c)
+                code = COMMENT.sub("", c)
+            except NotImplementedError:
+                pass  # left with goto: dropped below
         m = DROP.search(code)
         if not m and FP64.search(code.split("{", 1)[0]):
             m = FP64.search(code.split("{", 1)[0])
@@ -252,6 +266,25 @@ def add_device_twins(text: str) -> str:
     return DEVICE_TWIN.sub(twin, text)
 
 
+# Warp's generic `T& operator+=(T& a, const T& b)` (and -=) can't deduce T when b is an array element
+# (`device T&`), as in array.h's adjoints: `adj_value += g` with `T device& g = index(adj_buf, i)`.
+# Add overloads taking a device rhs; add()/sub() take thread refs, so copy the element first.
+# Once CONST_REF has made b by-value (`const T b`), it already binds a device lvalue and needs no twin;
+# adding one then would make the call ambiguous.
+DEVICE_RHS_OPS = re.compile(r"template <typename T> CUDA_CALLABLE inline T thread& operator(?P<op>[+-])=\(T thread& a, const T(?P<ref> thread&)? ?b\)\n\{\n    a = (?P<fn>add|sub)\(a, b\);\n    return a;\n\}")
+
+
+def add_device_rhs_ops(text: str) -> str:
+    def twin(m):
+        if not m.group("ref"):
+            return m.group(0)
+        return (m.group(0) + f"\ntemplate <typename T> CUDA_CALLABLE inline T thread& operator{m.group('op')}=(T thread& a, const T device& b)"
+                f"\n{{\n    T b_ = b;\n    a = {m.group('fn')}(a, b_);\n    return a;\n}}")
+    out, n = DEVICE_RHS_OPS.subn(twin, text)
+    assert n == 2, f"expected Warp's generic += and -= templates, found {n}"
+    return out
+
+
 _HEADER = None
 
 
@@ -260,7 +293,7 @@ def build_header() -> str:
     global _HEADER
     if _HEADER is None:
         seen.clear(); STATS.clear(); DROPPED.clear()
-        _HEADER = PRELUDE + add_device_twins(filter_chunks(inline("builtin.h"), STATS))
+        _HEADER = PRELUDE + add_device_rhs_ops(add_device_twins(filter_chunks(inline("builtin.h"), STATS)))
     return _HEADER
 
 

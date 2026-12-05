@@ -5,14 +5,16 @@ Path: @wp.kernel -> Warp's own CUDA codegen -> codegen.to_msl -> Metal runtime c
 Warp also sees as ordinary CPU arrays, so CPU and GPU touch the same memory, no copies.
 
 Contract (public API, re-exported by warp_metal/__init__.py):
-    empty(shape, dtype) -> wp.array      Warp CPU array backed by a shared MTLBuffer
-    zeros(shape, dtype) -> wp.array
-    full(shape, value, dtype) -> wp.array
-    from_numpy(a, dtype) -> wp.array
-    clone(src, dtype=None) -> wp.array   copy of a wp.array or numpy array into Metal memory
+    empty(shape, dtype, requires_grad=False) -> wp.array   Warp CPU array backed by a shared MTLBuffer
+    zeros(shape, dtype, requires_grad=False) -> wp.array
+    full(shape, value, dtype, requires_grad=False) -> wp.array
+    from_numpy(a, dtype, requires_grad=False) -> wp.array
+    clone(src, dtype=None, requires_grad=False) -> wp.array   copy of a wp.array or numpy array
     copy(dest, src)                      element copy between arrays of the same shape (syncs first)
     is_metal_array(a) -> bool
-    launch(kernel, dim, inputs=(), outputs=(), block_dim=256)
+    launch(kernel, dim, inputs=(), outputs=(), block_dim=256,
+           adj_inputs=(), adj_outputs=(), adjoint=False)  adjoint=True runs the backward kernel
+    launch_tiled(kernel, dim, inputs=(), outputs=(), block_dim=256)   tile kernels (wp.tile_*)
     synchronize()                        wait for all launched work
     install() / uninstall()              opt-in: device="metal" for wp.launch / wp.zeros / ...
 
@@ -25,6 +27,10 @@ command buffer is committed (without waiting) every AUTO_FLUSH_DISPATCHES dispat
 GPU starts working on long launch sequences early; command buffers on the one queue run in
 commit order. synchronize() commits whatever is pending and waits for everything, raising
 any GPU error.
+
+Gradients: a Metal array's .grad is Metal-backed too (requires_grad=True, or arr.requires_grad = True
+later). Under install(), wp.Tape records device="metal" launches and tape.backward() replays their
+backward kernels on the GPU.
 
 arr.zero_() and arr.fill_(v) on contiguous Metal arrays run on the GPU in stream order (async), so
 they need no synchronize() around them.
@@ -45,10 +51,10 @@ import struct
 import Metal
 import numpy as np
 import warp as wp
-from warp._src.context import pack_arg
+from warp._src.context import _build_launch_bounds_from_tuple, pack_arg
 from warp._src.types import array_t, indexedarray_t, launch_bounds_t, type_size_in_bytes, type_to_warp
 
-from . import headers
+from . import headers, tiles
 from .codegen import cuda_source, to_msl
 
 HEADER = headers.build_header()
@@ -94,7 +100,7 @@ def _shape_tuple(shape) -> tuple[int, ...]:
     return (int(shape),) if isinstance(shape, (int, np.integer)) else tuple(int(s) for s in shape)
 
 
-def empty(shape, dtype=float) -> wp.array:
+def empty(shape, dtype=float, requires_grad=False) -> wp.array:
     """A Warp CPU array whose memory is a shared MTLBuffer (unified memory, zero-copy).
 
     The buffer lives exactly as long as the array (and its views, which keep the parent alive);
@@ -112,24 +118,29 @@ def empty(shape, dtype=float) -> wp.array:
     def deleter(ptr, size, _buf=buf, _base=base):  # closure keeps the MTLBuffer alive with the array
         _unregister(_base)
 
-    return wp.array(ptr=base, dtype=dtype, shape=shape, device="cpu", deleter=deleter)
-
-
-def zeros(shape, dtype=float) -> wp.array:
-    arr = empty(shape, dtype)
-    _np_view(arr).view(np.uint8)[...] = 0
+    arr = wp.array(ptr=base, dtype=dtype, shape=shape, device="cpu", deleter=deleter)
+    if requires_grad:
+        arr.requires_grad = True  # _alloc_grad below gives Metal arrays a Metal-backed, zeroed grad
     return arr
 
 
-def full(shape, value, dtype=float) -> wp.array:
+def zeros(shape, dtype=float, requires_grad=False) -> wp.array:
     arr = empty(shape, dtype)
+    _np_view(arr).view(np.uint8)[...] = 0
+    if requires_grad:
+        arr.requires_grad = True
+    return arr
+
+
+def full(shape, value, dtype=float, requires_grad=False) -> wp.array:
+    arr = empty(shape, dtype, requires_grad=requires_grad)
     scalar = getattr(dtype, "_wp_scalar_type_", None) or type_to_warp(dtype)
     v = np.asarray(value, dtype=wp.dtype_to_numpy(scalar))
     _np_view(arr)[...] = v
     return arr
 
 
-def from_numpy(a, dtype=None) -> wp.array:
+def from_numpy(a, dtype=None, requires_grad=False) -> wp.array:
     a = np.asarray(a)
     if dtype is None:
         dtype = wp.dtype_from_numpy(a.dtype)
@@ -141,16 +152,19 @@ def from_numpy(a, dtype=None) -> wp.array:
         arr_shape = a.shape[:-2]  # matrices given as (..., rows, cols)
     else:
         arr_shape = a.shape[:-1]  # vectors / transforms / flat matrices given as (..., length)
-    arr = empty(arr_shape, dtype)
+    arr = empty(arr_shape, dtype, requires_grad=requires_grad)
     _np_view(arr)[...] = a.reshape(_np_view(arr).shape)
     return arr
 
 
-def clone(src, dtype=None) -> wp.array:
-    """Copy a wp.array (any device) or numpy array into a new Metal-backed array."""
+def clone(src, dtype=None, requires_grad=None) -> wp.array:
+    """Copy a wp.array (any device) or numpy array into a new Metal-backed array.
+
+    requires_grad defaults to the source's (a fresh zeroed grad; gradients are not copied)."""
     if isinstance(src, wp.array):
-        return from_numpy(src.numpy(), dtype or src.dtype)
-    return from_numpy(src, dtype)
+        rg = src.requires_grad if requires_grad is None else requires_grad
+        return from_numpy(src.numpy(), dtype or src.dtype, requires_grad=rg)
+    return from_numpy(src, dtype, requires_grad=bool(requires_grad))
 
 
 def copy(dest: wp.array, src) -> None:
@@ -165,19 +179,52 @@ def is_metal_array(a) -> bool:
     return isinstance(a, wp.array) and a.ptr is not None and _lookup(a.ptr) is not None
 
 
+_orig_alloc_grad = wp.array._alloc_grad
+
+
+def _alloc_grad(self):
+    """Metal arrays get a Metal-backed, zeroed gradient (Warp would allocate CPU memory the GPU can't see)."""
+    if self.ptr is not None and is_metal_array(self) and self.is_contiguous:
+        self._grad = zeros(self.shape, self.dtype)
+        self.ctype = None  # re-create the C representation with the new grad pointer
+        return
+    return _orig_alloc_grad(self)
+
+
+_alloc_grad.__wrapped__ = _orig_alloc_grad
+wp.array._alloc_grad = _alloc_grad
+
+
 # ---------------------------------------------------------------- compile cache
 _libraries: dict[str, object] = {}  # sha of MSL source -> MTLLibrary (one per Warp module version)
-_pipelines: dict[int, tuple] = {}  # id(kernel) -> (kernel, pipeline, msl); kernel kept alive so ids aren't reused
+# (id(kernel), adjoint, block_dim or None) -> (kernel, _Pipe); kernel kept alive so ids aren't reused
+_pipelines: dict[tuple, tuple] = {}
 
 
-def _pipeline(kernel):
-    hit = _pipelines.get(id(kernel))
-    if hit is not None and hit[0] is kernel:
-        return hit[1]
-    msl, entries = to_msl(cuda_source(kernel), HEADER)
-    name = next((n for n in entries if n.startswith(kernel.key + "_")), None)
+class _Pipe:
+    """A compiled kernel. Tile kernels are compiled per block_dim (WP_TILE_BLOCK_DIM is baked into the
+    module) and carry the threadgroup arena size their launches must set."""
+
+    __slots__ = ("pso", "msl", "tiled", "arena")
+
+    def __init__(self, pso, msl, tiled, arena):
+        self.pso, self.msl, self.tiled, self.arena = pso, msl, tiled, arena
+
+
+def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
+    """Forward pipelines come from a forward-only build of the kernel; the backward pipeline from a
+    second build with enable_backward, made on the first adjoint launch. Non-tile kernels don't depend
+    on block_dim: one variant each, stored under None."""
+    for key in ((id(kernel), adjoint, None), (id(kernel), adjoint, block_dim)):
+        hit = _pipelines.get(key)
+        if hit is not None and hit[0] is kernel:
+            return hit[1]
+    msl, entries = to_msl(cuda_source(kernel, backward=adjoint, block_dim=block_dim), HEADER)
+    suffix = "_cuda_kernel_backward" if adjoint else "_cuda_kernel_forward"
+    name = next((n for n in entries if n.startswith(kernel.key + "_") and n.endswith(suffix)), None)
     if name is None:
-        raise RuntimeError(f"kernel {kernel.key!r} not found in generated module (entries: {list(entries)})")
+        what = "backward kernel (is enable_backward=False set on it?)" if adjoint else "kernel"
+        raise RuntimeError(f"{what} {kernel.key!r} not found in generated module (entries: {list(entries)})")
     digest = hashlib.sha1(msl.encode()).hexdigest()
     lib = _libraries.get(digest)
     if lib is None:
@@ -188,8 +235,22 @@ def _pipeline(kernel):
     pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_(name), None)
     if pso is None:
         raise RuntimeError(f"pipeline creation failed for {kernel.key!r}: {err}")
-    _pipelines[id(kernel)] = (kernel, pso, msl)
-    return pso
+    tiled = "_wp_smem [[threadgroup(0)]]" in msl
+    arena = 0
+    if tiled:
+        limit = int(dev.maxThreadgroupMemoryLength())
+        try:
+            generated = msl.split(tiles.build_tile_header(), 1)[-1]  # the module's own code, headers excluded
+            arena = tiles.arena_bytes(block_dim, kernel.adj.get_total_required_shared(), limit,
+                                      scratch=tiles.scratch_bytes(generated, block_dim))
+        except RuntimeError as e:
+            raise RuntimeError(f"kernel {kernel.key!r}: {e}. Use smaller tiles or a smaller block_dim.") from None
+        if block_dim > int(pso.maxTotalThreadsPerThreadgroup()):
+            raise RuntimeError(f"kernel {kernel.key!r}: block_dim={block_dim} exceeds this pipeline's limit of "
+                               f"{pso.maxTotalThreadsPerThreadgroup()} threads per threadgroup")
+    pipe = _Pipe(pso, msl, tiled, arena)
+    _pipelines[(id(kernel), adjoint, block_dim if tiled else None)] = (kernel, pipe)
+    return pipe
 
 
 # ---------------------------------------------------------------- argument packing
@@ -252,14 +313,15 @@ _SCALAR_FMT = {
 class _Plan:
     """Per (kernel, launch ndim): pipeline, params struct layout and per-argument packers."""
 
-    def __init__(self, kernel, pso, values):
-        self.pso = pso
+    def __init__(self, kernel, pipe, values, slots):
+        self.pipe = pipe
+        self.pso = pso = pipe.pso
         self.max_tg = int(pso.maxTotalThreadsPerThreadgroup())
         cls = type("Params", (ctypes.Structure,), {"_fields_": [(n, type(c)) for n, c in values]})
         self.size = ctypes.sizeof(cls)
         self.fields = [(getattr(cls, n).offset, getattr(cls, n).size) for n, _ in values]
         self.kinds = []  # per kernel arg: ("array", key) | ("scalar", struct) | ("other", None)
-        for arg, (_, c) in zip(kernel.adj.args, values[1:]):
+        for (arg, _adj), (_, c) in zip(slots, values[1:]):
             t = arg.type
             if wp._src.types.is_array(t) and type(c) is array_t and wp._src.types.concrete_array_type(t) is wp.array:
                 self.kinds.append(("array", (t.dtype, t.ndim)))
@@ -273,11 +335,16 @@ _plans: dict[tuple, _Plan] = {}
 _bounds_bytes: dict[tuple, tuple[bytes, int]] = {}
 
 
-def _bounds(dim):
-    key = (dim,) if isinstance(dim, (int, np.integer)) else tuple(dim)
+def _bounds(dim, kernel_dim=None):
+    key = ((dim,) if isinstance(dim, (int, np.integer)) else tuple(dim), kernel_dim)
     hit = _bounds_bytes.get(key)
     if hit is None:
-        b = launch_bounds_t(tuple(int(d) for d in key))
+        dims = tuple(int(d) for d in key[0])
+        if kernel_dim is not None and len(dims) > kernel_dim:
+            # extra trailing dims (launch_tiled's block_dim) share coordinates, exactly as in Warp
+            b = _build_launch_bounds_from_tuple(dims, kernel_dim)
+        else:
+            b = launch_bounds_t(dims)
         hit = (bytes(b), int(b.size), b)
         _bounds_bytes[key] = hit
     return hit
@@ -392,8 +459,13 @@ def _np_view(arr: wp.array) -> np.ndarray:
     return np.asarray(_RawView(_orig_array_interface.fget(arr)))
 
 
-def launch(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
-    """Enqueue `kernel` over `dim` (int or tuple of up to 4 ints) on the Metal GPU. Asynchronous."""
+def launch(kernel, dim, inputs=(), outputs=(), block_dim=256, adj_inputs=(), adj_outputs=(), adjoint=False) -> None:
+    """Enqueue `kernel` over `dim` (int or tuple of up to 4 ints) on the Metal GPU. Asynchronous.
+
+    adjoint=True launches the backward kernel, as wp.launch(..., adjoint=True) does: the forward
+    arguments, then one adjoint per argument (adj_inputs + adj_outputs; arrays' gradients, which must
+    be Metal-backed; None for no gradient). Empty adj_inputs/adj_outputs mean "all None".
+    """
     args = (*inputs, *outputs) if outputs else tuple(inputs)
     kargs = kernel.adj.args
     if len(args) != len(kargs):
@@ -401,35 +473,47 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
     if kernel.is_generic:  # typing.Any / generic params: pick the concrete overload like wp.launch does
         kernel = kernel._add_normalized_overload(kernel.infer_argument_types(list(args)))
         kargs = kernel.adj.args
+    if adjoint:
+        adj_args = (*adj_inputs, *adj_outputs)
+        if not adj_args:
+            adj_args = (None,) * len(kargs)
+        if len(adj_args) != len(kargs):
+            raise TypeError(f"adjoint launch of {kernel.key!r} needs {len(kargs)} adjoint arguments, got {len(adj_args)}")
+        args = (*args, *adj_args)
+        slots = _adjoint_slots(kernel)
+    else:
+        slots = _forward_slots(kernel)
 
-    dim_raw, n, bounds = _bounds(dim)
+    pipe = _pipeline(kernel, block_dim, adjoint)  # runs codegen first: it sets kernel.adj.kernel_dim
+    dim_raw, n, bounds = _bounds(dim, kernel.adj.kernel_dim)
     if n == 0:
         return
 
     used: dict[int, object] = {}
-    plan = _plans.get((id(kernel), len(bounds.shape)))
-    if plan is None or plan.pso is not _pipeline(kernel):
+    plan_key = (id(kernel), len(bounds.shape), adjoint, block_dim if pipe.tiled else None)
+    plan = _plans.get(plan_key)
+    if plan is None or plan.pipe is not pipe:
         # first launch: pack everything through Warp, then remember the layout
         values = [("dim", bounds)]
-        for arg, v in zip(kargs, args):
-            values.append((arg.label, _patch(pack_arg(kernel, arg.type, arg.label, v, "cpu"), used)))
-        plan = _Plan(kernel, _pipeline(kernel), values)
-        _plans[(id(kernel), len(bounds.shape))] = plan
+        for i, ((arg, adj), v) in enumerate(zip(slots, args)):
+            values.append((f"a{i}", _patch(pack_arg(kernel, arg.type, arg.label, v, "cpu", adj), used)))
+        plan = _Plan(kernel, pipe, values, slots)
+        _plans[plan_key] = plan
         _pipelines_keepalive[id(kernel)] = kernel
 
     raw = bytearray(plan.size)
     off, size = plan.fields[0]
     raw[off:off + size] = dim_raw
-    for (kind, info), arg, v, (off, size) in zip(plan.kinds, kargs, args, plan.fields[1:]):
+    for (kind, info), (arg, adj), v, (off, size) in zip(plan.kinds, slots, args, plan.fields[1:]):
         if kind == "array" and type(v) is wp.array:
             b = _pack_array(kernel, arg, info, v, used)
         elif kind == "scalar" and type(v) in (float, int, bool):
             try:
                 b = info.pack(v)
             except struct.error:
-                b = bytes(pack_arg(kernel, arg.type, arg.label, v, "cpu"))
+                b = bytes(pack_arg(kernel, arg.type, arg.label, v, "cpu", adj))
         else:
-            b = bytes(_patch(pack_arg(kernel, arg.type, arg.label, v, "cpu"), used))
+            b = bytes(_patch(pack_arg(kernel, arg.type, arg.label, v, "cpu", adj), used))
         raw[off:off + size] = b
     if _handle_resources:
         for v in args:
@@ -458,13 +542,38 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
             enc.useResource_usage_(buf, _RW)
             s.resident.add(key)
             s.keep.append(buf)
-    tg = block_dim if block_dim <= plan.max_tg else plan.max_tg
-    if tg > n:
-        tg = n
+    if pipe.tiled:
+        # tile kernels cooperate across exactly block_dim threads, with the shared arena at threadgroup 0
+        if n % block_dim:
+            raise ValueError(f"tile kernel {kernel.key!r}: launch size {n} is not a multiple of block_dim={block_dim}; "
+                             "use warp_metal.launch_tiled()")
+        enc.setThreadgroupMemoryLength_atIndex_(pipe.arena, 0)
+        tg = block_dim
+    else:
+        tg = block_dim if block_dim <= plan.max_tg else plan.max_tg
+        if tg > n:
+            tg = n
     enc.dispatchThreads_threadsPerThreadgroup_((n, 1, 1), (max(1, tg), 1, 1))
     s.dispatches += 1
     if s.dispatches >= AUTO_FLUSH_DISPATCHES:
         s.flush()
+
+
+def _forward_slots(kernel):
+    return [(a, False) for a in kernel.adj.args]
+
+
+def _adjoint_slots(kernel):
+    """Backward entry params after `dim`: the forward args, then one adjoint per arg (Warp's order)."""
+    return [(a, False) for a in kernel.adj.args] + [(a, True) for a in kernel.adj.args]
+
+
+def launch_tiled(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
+    """Like wp.launch_tiled: each point of `dim` gets a block of `block_dim` cooperating threads."""
+    dims = [dim] if isinstance(dim, (int, np.integer)) else list(dim)
+    if len(dims) > 3:
+        raise RuntimeError("launch_tiled() requires a grid with fewer than 4 dimensions")
+    launch(kernel, [*dims, block_dim], inputs, outputs, block_dim=block_dim)
 
 
 _RW = Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite
@@ -621,45 +730,83 @@ def install() -> None:
         setattr(warp, name, fn)
 
     o = dict((n, getattr(warp, n)) for n in
-             ("launch", "zeros", "empty", "full", "zeros_like", "empty_like", "full_like", "clone", "from_numpy"))
+             ("launch", "launch_tiled", "zeros", "empty", "full", "zeros_like", "empty_like", "full_like", "clone",
+              "from_numpy"))
 
-    def launch_(kernel, dim, inputs=(), outputs=(), *args, device=None, block_dim=None, **kwargs):
+    def launch_(kernel, dim, inputs=(), outputs=(), adj_inputs=(), adj_outputs=(), device=None, stream=None,
+                adjoint=False, record_tape=True, record_cmd=False, max_blocks=0, block_dim=None):
+        if _is_metal(device):
+            if record_cmd or stream is not None:
+                raise NotImplementedError("warp_metal: record_cmd and streams are not supported on Metal")
+            bd = int(block_dim) if block_dim else 256
+            launch(kernel, dim, inputs, outputs, block_dim=bd,
+                   adj_inputs=adj_inputs, adj_outputs=adj_outputs, adjoint=adjoint)
+            tape = wp._src.context.runtime.tape
+            if tape is not None and record_tape and not adjoint:
+                # Warp's Tape.record_launch resolves the device name, which "metal" isn't: record directly.
+                # Tape.backward replays this entry through wp.launch(..., device="metal", adjoint=True).
+                tape.launches.append([kernel, dim, max_blocks, list(inputs), list(outputs), "metal", bd, {}])
+            return None
+        synchronize()
+        return o["launch"](kernel, dim, inputs, outputs, adj_inputs, adj_outputs, device=device, stream=stream,
+                           adjoint=adjoint, record_tape=record_tape, record_cmd=record_cmd,
+                           max_blocks=max_blocks, block_dim=block_dim)
+
+    def launch_tiled_(kernel, dim=None, inputs=(), outputs=(), *args, device=None, block_dim=None, **kwargs):
         if _is_metal(device):
             if args or kwargs.get("adjoint"):
                 raise NotImplementedError("warp_metal: adjoint launches are not supported")
-            return launch(kernel, dim, inputs, outputs, block_dim=block_dim or 256)
+            return launch_tiled(kernel, dim, inputs, outputs, block_dim=block_dim or 256)
         synchronize()
-        return o["launch"](kernel, dim, inputs, outputs, *args, device=device, block_dim=block_dim, **kwargs)
+        return o["launch_tiled"](kernel, *args, dim=dim, inputs=inputs, outputs=outputs, device=device,
+                                 block_dim=block_dim, **kwargs)
 
-    def zeros_(shape=0, dtype=float, device=None, *a, **k):
-        return zeros(shape, dtype) if _is_metal(device) else o["zeros"](shape, dtype, device, *a, **k)
-
-    def empty_(shape=0, dtype=float, device=None, *a, **k):
-        return empty(shape, dtype) if _is_metal(device) else o["empty"](shape, dtype, device, *a, **k)
-
-    def full_(shape=0, value=0, dtype=None, device=None, *a, **k):
+    def zeros_(shape=0, dtype=float, device=None, requires_grad=False, *a, **k):
         if _is_metal(device):
-            return full(shape, value, dtype if dtype is not None else type(value) if not isinstance(value, int) else wp.int32)
-        return o["full"](shape, value, dtype, device, *a, **k)
+            return zeros(shape, dtype, requires_grad=requires_grad)
+        return o["zeros"](shape, dtype, device, requires_grad, *a, **k)
 
-    def zeros_like_(src, device=None, *a, **k):
-        return zeros(src.shape, src.dtype) if _is_metal(device) else o["zeros_like"](src, device, *a, **k)
-
-    def empty_like_(src, device=None, *a, **k):
-        return empty(src.shape, src.dtype) if _is_metal(device) else o["empty_like"](src, device, *a, **k)
-
-    def full_like_(src, value, device=None, *a, **k):
-        return full(src.shape, value, src.dtype) if _is_metal(device) else o["full_like"](src, value, device, *a, **k)
-
-    def clone_(src, device=None, *a, **k):
-        return clone(src) if _is_metal(device) else o["clone"](src, device, *a, **k)
-
-    def from_numpy_(arr, dtype=None, shape=None, device=None, *a, **k):
+    def empty_(shape=0, dtype=float, device=None, requires_grad=False, *a, **k):
         if _is_metal(device):
-            return from_numpy(np.asarray(arr) if shape is None else np.asarray(arr).reshape(shape), dtype)
-        return o["from_numpy"](arr, dtype, shape, device, *a, **k)
+            return empty(shape, dtype, requires_grad=requires_grad)
+        return o["empty"](shape, dtype, device, requires_grad, *a, **k)
 
-    for name, fn in (("launch", launch_), ("zeros", zeros_), ("empty", empty_), ("full", full_),
+    def full_(shape=0, value=0, dtype=None, device=None, requires_grad=False, *a, **k):
+        if _is_metal(device):
+            dt = dtype if dtype is not None else type(value) if not isinstance(value, int) else wp.int32
+            return full(shape, value, dt, requires_grad=requires_grad)
+        return o["full"](shape, value, dtype, device, requires_grad, *a, **k)
+
+    def zeros_like_(src, device=None, requires_grad=None, *a, **k):
+        if _is_metal(device):
+            rg = src.requires_grad if requires_grad is None else requires_grad
+            return zeros(src.shape, src.dtype, requires_grad=rg)
+        return o["zeros_like"](src, device, requires_grad, *a, **k)
+
+    def empty_like_(src, device=None, requires_grad=None, *a, **k):
+        if _is_metal(device):
+            rg = src.requires_grad if requires_grad is None else requires_grad
+            return empty(src.shape, src.dtype, requires_grad=rg)
+        return o["empty_like"](src, device, requires_grad, *a, **k)
+
+    def full_like_(src, value, device=None, requires_grad=None, *a, **k):
+        if _is_metal(device):
+            rg = src.requires_grad if requires_grad is None else requires_grad
+            return full(src.shape, value, src.dtype, requires_grad=rg)
+        return o["full_like"](src, value, device, requires_grad, *a, **k)
+
+    def clone_(src, device=None, requires_grad=None, *a, **k):
+        if _is_metal(device):
+            return clone(src, requires_grad=requires_grad)
+        return o["clone"](src, device, requires_grad, *a, **k)
+
+    def from_numpy_(arr, dtype=None, shape=None, device=None, requires_grad=False, *a, **k):
+        if _is_metal(device):
+            data = np.asarray(arr) if shape is None else np.asarray(arr).reshape(shape)
+            return from_numpy(data, dtype, requires_grad=requires_grad)
+        return o["from_numpy"](arr, dtype, shape, device, requires_grad, *a, **k)
+
+    for name, fn in (("launch", launch_), ("launch_tiled", launch_tiled_), ("zeros", zeros_), ("empty", empty_), ("full", full_),
                      ("zeros_like", zeros_like_), ("empty_like", empty_like_), ("full_like", full_like_),
                      ("clone", clone_), ("from_numpy", from_numpy_)):
         fn.__wrapped__ = o[name]
