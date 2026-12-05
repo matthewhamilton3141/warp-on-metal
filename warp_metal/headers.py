@@ -13,7 +13,7 @@ import warp
 NATIVE = pathlib.Path(warp.__file__).parent / "native"
 # headers whose pointers/casts refer to thread-local values (only their atomics touch device memory)
 MATH_HEADERS = ("vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "svd.h")
-CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "range.h", "rand.h", "noise.h", "svd.h"]
+CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "range.h", "rand.h", "noise.h", "svd.h", "hashgrid.h"]
 seen = set()
 
 REF = re.compile(r"(?<!device)(?<=[\w>\]])&(?=[\s)>,])")       # T& x  -> T thread& x

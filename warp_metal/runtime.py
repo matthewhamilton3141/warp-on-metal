@@ -302,6 +302,21 @@ def _pack_array(kernel, arg, key, v, used):
     return raw
 
 
+# ---------------------------------------------------------------- opaque handles (geometry)
+# Kernels reach hash grids, meshes and BVHs through a uint64 id (the GPU address of a descriptor),
+# which argument packing can't see through. Owners register the buffers behind each id so launches
+# that receive the id keep them resident (useResource) and alive until the work completes.
+_handle_resources: dict[int, tuple] = {}
+
+
+def register_handle(handle: int, buffers) -> None:
+    _handle_resources[int(handle)] = tuple(buffers)
+
+
+def unregister_handle(handle: int) -> None:
+    _handle_resources.pop(int(handle), None)
+
+
 # ---------------------------------------------------------------- command stream
 class _Stream:
     def __init__(self):
@@ -413,6 +428,13 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
         else:
             b = bytes(_patch(pack_arg(kernel, arg.type, arg.label, v, "cpu"), used))
         raw[off:off + size] = b
+    if _handle_resources:
+        for v in args:
+            if type(v) is int:
+                bufs = _handle_resources.get(v)
+                if bufs:
+                    for buf in bufs:
+                        used[id(buf)] = buf
 
     s = _stream
     enc = s.encoder()
@@ -639,6 +661,10 @@ def install() -> None:
                      ("clone", clone_), ("from_numpy", from_numpy_)):
         fn.__wrapped__ = o[name]
         patch(name, fn)
+
+    from . import geometry  # wp.HashGrid / wp.Mesh / wp.Bvh with device="metal"
+
+    geometry._install(patch)
 
 
 def uninstall() -> None:
