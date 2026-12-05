@@ -424,11 +424,14 @@ template <typename TileC, typename TileA0, typename TileB0> struct wpm_acc_t {
     {
         if constexpr (ok) {
             WP_TILE_SYNC();  // C's last writer may be another simdgroup (tile_zeros, a load)
+            #pragma unroll
             for (int r = 0; r < ROUNDS; ++r) {
                 const int g = group(r);
-                if (g >= G) break;
+                if (G % NSG != 0 && g >= G) continue;  // continue, not break: keeps the loop unrollable
                 const int bi = (g / GN) * RU, bj = (g % GN) * RV;
+                #pragma unroll
                 for (int u = 0; u < RU; ++u)
+                    #pragma unroll
                     for (int v = 0; v < RV; ++v)
                         partitioned_gemm::wpm_mm_load<L>(acc[r][u][v], C.data.ptr, (bi + u) * 8, (bj + v) * 8);
             }
@@ -439,11 +442,14 @@ template <typename TileC, typename TileA0, typename TileB0> struct wpm_acc_t {
     {
         if constexpr (ok) {
             WP_TILE_SYNC();  // nobody may still be reading C (it isn't read in the loop, but be safe at exit)
+            #pragma unroll
             for (int r = 0; r < ROUNDS; ++r) {
                 const int g = group(r);
-                if (g >= G) break;
+                if (G % NSG != 0 && g >= G) continue;  // continue, not break: keeps the loop unrollable
                 const int bi = (g / GN) * RU, bj = (g % GN) * RV;
+                #pragma unroll
                 for (int u = 0; u < RU; ++u)
+                    #pragma unroll
                     for (int v = 0; v < RV; ++v)
                         partitioned_gemm::wpm_mm_store<L>(acc[r][u][v], C.data.ptr, (bi + u) * 8, (bj + v) * 8);
             }
@@ -460,17 +466,22 @@ template <typename TileC, typename TileA0, typename TileB0> struct wpm_acc_t {
         constexpr int K = LA::Shape::dim(1);
         if constexpr (ok && wpm_acc_ab_ok<TileA, TileB>()) {
             // A and B were written by tile loads, which end with a barrier; C is private to each simdgroup
+            #pragma unroll
             for (int r = 0; r < ROUNDS; ++r) {
                 const int g = group(r);
-                if (g >= G) break;
+                if (G % NSG != 0 && g >= G) continue;  // continue, not break: keeps the loop unrollable
                 const int bi = (g / GN) * RU, bj = (g % GN) * RV;
-                for (int k = 0; k < K; k += 8) {
+                                for (int k = 0; k < K; k += 8) {  // not unrolled: unrolling keeps every k-step's operands live
                     metal::simdgroup_float8x8 ma[RU], mb[RV];
+                    #pragma unroll
                     for (int u = 0; u < RU; ++u)
                         partitioned_gemm::wpm_mm_load<LA>(ma[u], A.data.ptr, (bi + u) * 8, k);
+                    #pragma unroll
                     for (int v = 0; v < RV; ++v)
                         partitioned_gemm::wpm_mm_load<LB>(mb[v], B.data.ptr, k, (bj + v) * 8);
+                    #pragma unroll
                     for (int u = 0; u < RU; ++u)
+                        #pragma unroll
                         for (int v = 0; v < RV; ++v)
                             metal::simdgroup_multiply_accumulate(acc[r][u][v], ma[u], mb[v], acc[r][u][v]);
                 }
@@ -484,7 +495,69 @@ template <typename TileC, typename TileA0, typename TileB0> struct wpm_acc_t {
             tile_matmul_acc(f, fa, fb, A, B, C, alpha, beta);
         }
     }
+
 };
+
+// Helpers for the per-loop accumulator structs codegen.py writes for "direct" matmul loops (see
+// codegen._acc_struct). Their fragments are named members, not an array: Metal's compiler keeps a
+// 16-fragment simdgroup_float8x8 array out of registers (about 890 GFLOP/s on an M4) but named values in
+// them (about 3,000 GFLOP/s with the same loop).
+template <typename V> inline bool wpm_direct_ok(thread const V& g)  // inside the array, rows contiguous
+{
+    return g.data.strides[1] == int(sizeof(float)) && g.data.strides[0] % int(sizeof(float)) == 0
+        && g.offset[0] >= 0 && g.offset[1] >= 0
+        && g.offset[0] + V::Shape::dim(0) <= g.data.shape[0] && g.offset[1] + V::Shape::dim(1) <= g.data.shape[1];
+}
+template <typename V> inline device float* wpm_direct_ptr(thread const V& g)
+{
+    return (device float*)((device char*)g.data.data
+        + int64_t(g.data.strides[0]) * g.offset[0] + int64_t(g.data.strides[1]) * g.offset[1]);
+}
+template <typename V> inline bool wpm_inside(thread const V& g, int r, int c)
+{
+    return r >= 0 && c >= 0 && r < g.data.shape[0] && c < g.data.shape[1];
+}
+template <typename V> inline device float* wpm_elem(thread const V& g, int r, int c)
+{
+    return (device float*)((device char*)g.data.data + int64_t(g.data.strides[0]) * r + int64_t(g.data.strides[1]) * c);
+}
+// Edge tiles (partly outside the array, or strided rows): one 8x8 fragment through a 256-byte slot per
+// simdgroup, zero-padded like Warp's bounds-checked tile_load / skipped like its tile_store.
+template <typename V>
+inline void wpm_frag_from_global(thread metal::simdgroup_float8x8& m, thread const V& g, int row, int col, threadgroup float* slot)
+{
+    const int lane = int(__metal_get_thread_index_in_simdgroup(uint()));
+    for (int e = lane; e < 64; e += 32) {
+        const int r = g.offset[0] + row + e / 8, c = g.offset[1] + col + e % 8;
+        slot[e] = wpm_inside(g, r, c) ? *wpm_elem(g, r, c) : 0.0f;
+    }
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    metal::simdgroup_load(m, (const threadgroup float*)slot, 8);
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+}
+template <typename V>
+inline void wpm_frag_to_global(thread const metal::simdgroup_float8x8& m, thread const V& g, int row, int col, threadgroup float* slot)
+{
+    const int lane = int(__metal_get_thread_index_in_simdgroup(uint()));
+    metal::simdgroup_store(m, slot, 8);
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    for (int e = lane; e < 64; e += 32) {
+        const int r = g.offset[0] + row + e / 8, c = g.offset[1] + col + e % 8;
+        if (wpm_inside(g, r, c))
+            *wpm_elem(g, r, c) = slot[e];
+    }
+    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+}
+template <int NSG> inline threadgroup float* wpm_slot_alloc()
+{
+    return (threadgroup float*)tile_shared_storage_t::alloc(NSG * 64 * int(sizeof(float)))
+        + int(__metal_get_simdgroup_index_in_threadgroup(uint())) * 64;
+}
+template <int NSG> inline void wpm_slot_free()
+{
+    WP_TILE_SYNC();  // every simdgroup is done with its slot before the space is handed out again
+    tile_shared_storage_t::alloc(-NSG * 64 * int(sizeof(float)));
+}
 }  // namespace wp
 """
 
@@ -575,8 +648,10 @@ def scratch_bytes(msl_kernels: str, block_dim: int) -> int:
     """Upper bound on the run-time scratch the generated kernels allocate (0 if they use no such op):
     per-lane partials (value + index + flag, e.g. argmax) and one whole-tile staging buffer (axis
     reductions, FFT and solver staging)."""
+    # wpm_acc_t's edge-tile fallback borrows one 8x8 float slot per simdgroup (SLOT_BYTES)
+    slots = (block_dim // 32) * 64 * 4 + 16 if ".mma_g(" in msl_kernels or ".store_global(" in msl_kernels else 0
     if not SCRATCH_OPS.search(msl_kernels):
-        return 0
+        return slots
     elem = max([_element_bytes(t) for t in TILE_TYPE.findall(msl_kernels)] or [8])
     tile_elems = 1
     for dims in TILE_SHAPE.findall(msl_kernels):
@@ -584,7 +659,7 @@ def scratch_bytes(msl_kernels: str, block_dim: int) -> int:
         for d in dims.split(","):
             n *= int(d)
         tile_elems = max(tile_elems, n)
-    return block_dim * (elem + 4 + 1) + elem * tile_elems + SCRATCH_FIXED
+    return block_dim * (elem + 4 + 1) + elem * tile_elems + SCRATCH_FIXED + slots
 
 
 def arena_bytes(block_dim: int, shared_bytes: int, limit: int | None = None, scratch: int | None = None) -> int:

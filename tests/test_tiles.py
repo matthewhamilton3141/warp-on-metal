@@ -1,4 +1,6 @@
 """Warp tile kernels (wp.tile_*, launch_tiled) on Metal vs Warp's CPU backend."""
+import re
+
 import numpy as np
 import pytest
 import warp as wp
@@ -291,5 +293,63 @@ def test_matmul_register_accumulator(kernel, rewritten, expect):
     mA, mB, mC = wm.from_numpy(A, wp.float32), wm.from_numpy(B, wp.float32), wm.zeros((M, N), wp.float32)
     wm.launch_tiled(kernel, (M // RT, N // RT), [mA, mB, mC, stop], block_dim=128)
     wm.synchronize()
-    assert (".mma(" in runtime._pipeline(kernel, 128).msl) == rewritten  # only rewritten kernels call .mma(
+    assert bool(re.search(r"\.mma(_g)?\(", runtime._pipeline(kernel, 128).msl)) == rewritten  # only rewritten kernels call .mma(
     np.testing.assert_allclose(mC.numpy(), expect(A, B, stop), rtol=1e-4, atol=1e-4)
+
+
+# Direct matmul loops (codegen._register_accumulators "direct"/"fused"): operands straight from device
+# memory, C never in threadgroup memory. Edge tiles take the per-simdgroup slot path.
+def _gemm_ragged(TM, TN, TK):
+    @wp.kernel(module="unique")
+    def gemm(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C: wp.array2d(dtype=float)):
+        i, j = wp.tid()
+        acc = wp.tile_zeros(shape=(TM, TN), dtype=float)
+        for k in range((A.shape[1] + TK - 1) // TK):
+            a = wp.tile_load(A, shape=(TM, TK), offset=(i * TM, k * TK))
+            b = wp.tile_load(B, shape=(TK, TN), offset=(k * TK, j * TN))
+            wp.tile_matmul(a, b, acc)
+        wp.tile_store(C, acc, offset=(i * TM, j * TN))
+    return gemm
+
+
+@pytest.mark.parametrize("M,N,K,TM,TN,TK,bd", [(70, 52, 44, 32, 32, 16, 128), (64, 64, 1000, 64, 64, 64, 128),
+                                               (9, 130, 17, 16, 64, 8, 64)])
+def test_matmul_direct_partial_tiles(M, N, K, TM, TN, TK, bd):
+    """Tiles hanging off the array: zero-padded loads, clipped stores (the slot path)."""
+    A = rng.standard_normal((M, K)).astype(np.float32)
+    B = rng.standard_normal((K, N)).astype(np.float32)
+    mA, mB, mC = wm.from_numpy(A, wp.float32), wm.from_numpy(B, wp.float32), wm.full((M, N), -7.0, wp.float32)
+    k = _gemm_ragged(TM, TN, TK)
+    wm.launch_tiled(k, (-(-M // TM), -(-N // TN)), [mA, mB, mC], block_dim=bd)
+    wm.synchronize()
+    assert ".store_global(" in runtime._pipeline(k, bd).msl  # the fused path, not Warp's
+    np.testing.assert_allclose(mC.numpy(), A @ B, rtol=1e-4, atol=1e-3)
+
+
+def test_matmul_direct_strided_operand():
+    """A column-strided view of A can't be read as 8x8 fragments directly: every tile takes the slot path."""
+    M, N, K, T = 64, 64, 64, 32
+    A2 = rng.standard_normal((M, 2 * K)).astype(np.float32)
+    B = rng.standard_normal((K, N)).astype(np.float32)
+    mA2 = wm.from_numpy(A2, wp.float32)
+    mA = mA2[:, ::2]
+    assert mA.strides[1] == 8
+    mB, mC = wm.from_numpy(B, wp.float32), wm.zeros((M, N), wp.float32)
+    wm.launch_tiled(_gemm_ragged(T, T, 16), (M // T, N // T), [mA, mB, mC], block_dim=64)
+    wm.synchronize()
+    np.testing.assert_allclose(mC.numpy(), A2[:, ::2] @ B, rtol=1e-4, atol=1e-3)
+
+
+def test_matmul_fused_arena_is_small():
+    """The fused loop allocates no tiles: its arena is allocator slots plus edge-path scratch, not the
+    24 KB of A, B and C a 64x64x16 GEMM would otherwise reserve (which costs GPU occupancy)."""
+    k = _gemm_ragged(64, 64, 16)
+    assert runtime._pipeline(k, 256).arena < 4096
+
+
+def test_matmul_block_choice():
+    from warp_metal.codegen import _mm_block
+    assert _mm_block(8, 8, 8) == (4, 8, 1)    # 64x64 tile: two simdgroups of 4x8, six idle (measured fastest)
+    assert _mm_block(4, 4, 2) == (4, 4, 1)    # 32x32
+    assert _mm_block(8, 4, 2) == (4, 4, 1)    # 64x32: wide-or-square before tall
+    assert _mm_block(3, 5, 2) == (1, 1, 8)    # 24x40: only 1x1 divides; 15 blocks over 2 simdgroups

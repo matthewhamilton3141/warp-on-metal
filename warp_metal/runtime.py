@@ -46,6 +46,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import hashlib
+import re
 import struct
 
 import Metal
@@ -241,7 +242,9 @@ def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
         limit = int(dev.maxThreadgroupMemoryLength())
         try:
             generated = msl.split(tiles.build_tile_header(), 1)[-1]  # the module's own code, headers excluded
-            arena = tiles.arena_bytes(block_dim, kernel.adj.get_total_required_shared(), limit,
+            # tiles the matmul rewrite keeps out of threadgroup memory (codegen._register_accumulators)
+            elided = sum(int(x) for x in re.findall(r"// wpm-elided-shared-bytes: (\d+)", generated))
+            arena = tiles.arena_bytes(block_dim, kernel.adj.get_total_required_shared() - elided, limit,
                                       scratch=tiles.scratch_bytes(generated, block_dim))
         except RuntimeError as e:
             raise RuntimeError(f"kernel {kernel.key!r}: {e}. Use smaller tiles or a smaller block_dim.") from None

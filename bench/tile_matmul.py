@@ -46,11 +46,31 @@ ref = A @ B
 flops = 2 * N ** 3
 t_np = bench(lambda: A @ B, lambda: None, 20)
 rows.append(("numpy (Accelerate, CPU)", "-", f"{np.abs(ref - A.astype(np.float64) @ B).max() / np.abs(ref).max():.1e}", t_np))
+try:  # Apple's own GPU GEMM, for reference (pip install pyobjc-framework-MetalPerformanceShaders)
+    import MetalPerformanceShaders as MPS
+    _dev = wm.runtime.dev
+    _q = _dev.newCommandQueue()
+    _desc = MPS.MPSMatrixDescriptor.matrixDescriptorWithRows_columns_rowBytes_dataType_(N, N, N * 4, MPS.MPSDataTypeFloat32)
+    _bufs = [_dev.newBufferWithBytes_length_options_(x.tobytes(), N * N * 4, 0) for x in (A, B)] + [_dev.newBufferWithLength_options_(N * N * 4, 0)]
+    _mats = [MPS.MPSMatrix.alloc().initWithBuffer_descriptor_(b, _desc) for b in _bufs]
+    _mm = MPS.MPSMatrixMultiplication.alloc().initWithDevice_transposeLeft_transposeRight_resultRows_resultColumns_interiorColumns_alpha_beta_(
+        _dev, False, False, N, N, N, 1.0, 0.0)
+    _cb = [_q.commandBuffer()]
+    def _mps():  # queue, like the warp-metal launches; _mps_sync waits once per batch
+        _mm.encodeToCommandBuffer_leftMatrix_rightMatrix_resultMatrix_(_cb[0], *_mats)
+    def _mps_sync():
+        _cb[0].commit(); _cb[0].waitUntilCompleted(); _cb[0] = _q.commandBuffer()
+    t_mps = bench(_mps, _mps_sync, 30, trials=5)
+    out = np.frombuffer(_bufs[2].contents().as_buffer(N * N * 4), dtype=np.float32).reshape(N, N)
+    rows.append(("Apple MPS (GPU, reference)", "-", f"{np.abs(out - A.astype(np.float64) @ B).max() / np.abs(ref).max():.1e}", t_mps))
+except ImportError:
+    pass
 mA, mB, mC = wm.from_numpy(A, wp.float32), wm.from_numpy(B, wp.float32), wm.zeros((N, N), wp.float32)
 ref64 = A.astype(np.float64) @ B.astype(np.float64)
-# K-tile 4 is not a multiple of 8, so those take Warp's portable cooperative GEMM; the rest use simdgroup_matrix
+# K-tile 4 is not a multiple of 8, so those take Warp's portable cooperative GEMM; the rest use simdgroup_matrix,
+# with operands read straight from device memory and the accumulator in registers (codegen "fused" loops)
 for TM, TN, TK, bd in [(32, 32, 4, 128), (64, 64, 4, 256), (16, 16, 16, 64), (32, 32, 16, 128), (64, 64, 8, 256),
-                       (64, 64, 16, 256), (64, 32, 32, 128)]:
+                       (64, 64, 16, 256), (64, 32, 32, 128), (64, 64, 64, 128), (64, 64, 256, 128)]:
     k = make_gemm(TM, TN, TK)
     mC = wm.zeros((N, N), wp.float32)
     t = bench(lambda: wm.launch_tiled(k, (N // TM, N // TN), [mA, mB, mC], block_dim=bd), wm.synchronize, 30, trials=5)

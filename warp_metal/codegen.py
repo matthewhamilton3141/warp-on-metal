@@ -19,6 +19,7 @@ Contract (other modules rely on these signatures):
 
 from __future__ import annotations
 
+import os
 import re
 import warnings
 
@@ -143,19 +144,191 @@ def _structure_gotos(fn: str) -> str:
 MATMUL_ACC_RE = re.compile(r"^(\s*)wp::tile_matmul_acc\(([^;()]*)\);\s*$")
 
 
-def _register_accumulators(fn: str) -> str:
+TILE_LOAD_RE = re.compile(r"^(\s*)(var_\w+) = (wp::tile_load<([^;]*?)>\([^;]*\);)\s*$")
+TILE_DECL_RE = re.compile(r"^\s*(wp::tile_shared_t<(.*)>) (var_\w+) = wp::tile_alloc_empty<.*\);\s*$")
+TILE_ZEROS_RE = re.compile(r"^\s*(var_\w+) = wp::tile_zeros<(?:wp::)?float(?:32)?, (\d+), (\d+)>\(\);\s*$")
+TILE_STORE_RE = re.compile(r"^(\s*)wp::tile_store<[^;]*?>\((var_\w+), (var_\w+), (var_\w+), (var_\w+)\);\s*$")
+ELIDED_MARK = "// wpm-elided-shared-bytes: "
+
+
+def _mm_block(bm: int, bn: int, nsg: int) -> tuple[int, int, int]:
+    """(RU, RV, rounds) for a direct matmul loop: each simdgroup owns `rounds` blocks of RU x RV 8x8
+    fragments of the bm x bn fragment grid, at most 32 fragments in all.
+
+    Measured on an M4 (1024^3 fp32), bigger blocks win even when that leaves simdgroups idle: a 64x64
+    tile with 8 simdgroups runs at 1,790 GFLOP/s as 2x4 on all of them and 2,920 as 4x8 on two. Each
+    fragment loaded from memory feeds more multiplies, and idle simdgroups cost little since other
+    threadgroups fill the core. At equal size, wide beats tall (4x8 2,920 vs 8x4 2,530) and square
+    beats thin (4x4 2,840 vs 2x8 2,660). So: blocks no taller than wide first, then the largest, then
+    the squarest, then the fewest rounds. WARP_METAL_MM_BLOCK=RUxRV forces a shape (for measurements)."""
+    forced = os.environ.get("WARP_METAL_MM_BLOCK")
+    cands = []
+    for ru in (1, 2, 4, 8):
+        for rv in (1, 2, 4, 8):
+            if bm % ru or bn % rv:
+                continue
+            rounds = -(-((bm // ru) * (bn // rv)) // nsg)
+            if rounds * ru * rv > 32:
+                continue
+            if forced and forced != f"{ru}x{rv}":
+                continue
+            cands.append(((ru <= rv), ru * rv, min(ru, rv), -rounds, ru, rv, rounds))
+    if not cands:
+        return (0, 0, 0)
+    *_, ru, rv, rounds = max(cands)
+    return ru, rv, rounds
+
+
+def _acc_struct(name: str, M: int, N: int, nsg: int, ru: int, rv: int, rounds: int) -> str:
+    """MSL for one direct matmul loop's accumulator: ROUNDS x RU x RV named simdgroup_float8x8 members
+    and straight-line code over them. Metal's compiler keeps named fragments in registers but not
+    arrays of them: a 4x4 block runs at about 3,000 GFLOP/s named and 890 as an array on an M4. (Writing
+    the same code inline in the kernel, as plain locals, measured slower: 2,720 vs 2,930.)
+    Methods: zero, load/store (C in threadgroup memory), mma_g (operands as Warp's global tile views,
+    read straight from device memory), store_global (C straight to the array)."""
+    bm, bn = M // 8, N // 8
+    gn, G = bn // rv, (bm // ru) * (bn // rv)
+    frags = [(r, u, v) for r in range(rounds) for u in range(ru) for v in range(rv)]
+    c = lambda r, u, v: f"c{r}_{u}_{v}"
+
+    def per_round(body, ind="        ") -> list[str]:
+        out = []
+        for r in range(rounds):
+            guard = f"if (g < {G}) " if (r + 1) * nsg > G else ""
+            out.append(f"{ind}{{ const int g = sg + {r * nsg}; {guard}{{ const int bi = (g / {gn}) * {ru}, bj = (g % {gn}) * {rv};")
+            out += [f"{ind}    {l}" for l in body(r)]
+            out.append(f"{ind}}} }}")
+        return out
+
+    each = lambda fmt: (lambda r: [fmt(c(r, u, v), u, v) for u in range(ru) for v in range(rv)])
+    L = [f"struct {name} {{  // {M}x{N} accumulator, {nsg} simdgroups, {rounds} x {ru}x{rv} fragments each",
+         "    metal::simdgroup_float8x8 " + ", ".join(c(*f) for f in frags) + ";",
+         "    static inline int sgi() { return static_cast<int>(__metal_get_simdgroup_index_in_threadgroup(uint())); }",
+         "    inline void zero() {",
+         *[f"        {c(*f)} = metal::simdgroup_float8x8(0.0f);" for f in frags],
+         "    }",
+         "    template <typename TileC> inline void load(thread TileC& C) {",
+         "        using L = typename TileC::Layout;",
+         "        WP_TILE_SYNC();  // C's last writer may be another simdgroup",
+         "        const int sg = sgi();",
+         *per_round(each(lambda x, u, v: f"partitioned_gemm::wpm_mm_load<L>({x}, C.data.ptr, (bi + {u}) * 8, (bj + {v}) * 8);")),
+         "    }",
+         "    template <typename TileC> inline void store(thread TileC& C) {",
+         "        using L = typename TileC::Layout;",
+         "        WP_TILE_SYNC();",
+         "        const int sg = sgi();",
+         *per_round(each(lambda x, u, v: f"partitioned_gemm::wpm_mm_store<L>({x}, C.data.ptr, (bi + {u}) * 8, (bj + {v}) * 8);")),
+         "        C.initialized = true;",
+         "        WP_TILE_SYNC();",
+         "    }",
+         "    template <typename GA, typename GB> inline void mma_g(thread const GA& ga, thread const GB& gb) {",
+         "        constexpr int K = GA::Shape::dim(1);",
+         "        static_assert(metal::is_same<typename GA::Type, float>::value && metal::is_same<typename GB::Type, float>::value",
+         f"            && GA::Shape::dim(0) == {M} && GB::Shape::dim(1) == {N} && GB::Shape::dim(0) == K && K % 8 == 0,",
+         "            \"warp_metal: matmul operands don't match the accumulator codegen wrote\");",
+         "        const int sg = sgi();",
+         "        if (wpm_direct_ok(ga) && wpm_direct_ok(gb)) {  // the same answer for the whole threadgroup",
+         "            const device float* pa = wpm_direct_ptr(ga);",
+         "            const device float* pb = wpm_direct_ptr(gb);",
+         "            const ulong lda = ulong(ga.data.strides[0]) / sizeof(float), ldb = ulong(gb.data.strides[0]) / sizeof(float);",
+         *per_round(lambda r: ["const device float* qa = pa + ulong(bi * 8) * lda;", "const device float* qb = pb + bj * 8;",
+                               "for (int k = 0; k < K; k += 8) {",
+                               "    metal::simdgroup_float8x8 " + ", ".join([f"a{u}" for u in range(ru)] + [f"b{v}" for v in range(rv)]) + ";",
+                               *[f"    metal::simdgroup_load(a{u}, qa, lda, ulong2(k, {u * 8}));" for u in range(ru)],
+                               *[f"    metal::simdgroup_load(b{v}, qb, ldb, ulong2({v * 8}, k));" for v in range(rv)],
+                               *[f"    metal::simdgroup_multiply_accumulate({c(r, u, v)}, a{u}, b{v}, {c(r, u, v)});"
+                                 for u in range(ru) for v in range(rv)],
+                               "}"], "            "),
+         "            return;",
+         "        }",
+         f"        threadgroup float* slot = wpm_slot_alloc<{nsg}>();  // edge tile: one fragment at a time",
+         *per_round(lambda r: ["for (int k = 0; k < K; k += 8) {", "    metal::simdgroup_float8x8 fa, fb;",
+                               *[f"    wpm_frag_from_global(fa, ga, (bi + {u}) * 8, k, slot); wpm_frag_from_global(fb, gb, k, (bj + {v}) * 8, slot); "
+                                 f"metal::simdgroup_multiply_accumulate({c(r, u, v)}, fa, fb, {c(r, u, v)});"
+                                 for u in range(ru) for v in range(rv)],
+                               "}"]),
+         f"        wpm_slot_free<{nsg}>();",
+         "    }",
+         "    template <typename Arr> inline void store_global(thread Arr& arr, int o0, int o1) {",
+         f"        const tile_global_t<float, tile_shape_t<{M}, {N}>, true, false> g0(arr, tile_coord(o0, o1));",
+         "        const int sg = sgi();",
+         "        if (wpm_direct_ok(g0)) {",
+         "            device float* p = wpm_direct_ptr(g0);",
+         "            const ulong ld = ulong(g0.data.strides[0]) / sizeof(float);",
+         *per_round(each(lambda x, u, v: f"metal::simdgroup_store({x}, p, ld, ulong2((bj + {v}) * 8, (bi + {u}) * 8));"), "            "),
+         "            return;",
+         "        }",
+         f"        threadgroup float* slot = wpm_slot_alloc<{nsg}>();",
+         *per_round(each(lambda x, u, v: f"wpm_frag_to_global({x}, g0, (bi + {u}) * 8, (bj + {v}) * 8, slot);")),
+         f"        wpm_slot_free<{nsg}>();",
+         "    }",
+         "};"]
+    return "namespace wp {\n" + "\n".join(L) + "\n}  // namespace wp\n"
+
+
+def _tile_decl(lines: list[str], tile: str):
+    """(line, type text, dtype, shape, strides) of `tile`'s shared-tile declaration, or None."""
+    for i, l in enumerate(lines):
+        m = TILE_DECL_RE.match(l)
+        if m and m.group(3) == tile:
+            ty = m.group(1)
+            shape = re.search(r"tile_shape_t<([\d,\s]+)>", ty)
+            stride = re.search(r"tile_stride_t<([\d,\s]+)>", ty)
+            if not (shape and stride):
+                return None
+            return (i, ty, ty.split("<", 1)[1].split(",", 1)[0].strip(),
+                    tuple(int(x) for x in shape.group(1).split(",")), tuple(int(x) for x in stride.group(1).split(",")))
+    return None
+
+
+def _direct_load(lines: list[str], depths: list[int], loop_start: int, call: int, tile: str) -> int | None:
+    """Line of `tile = wp::tile_load<...>(...);` if that load can feed the matmul at `call` directly
+    from device memory (wpm_acc_t::mma_g): it sits in the loop, in the same block as the call and before
+    it, and nothing else in the function uses `tile` apart from its declaration and that call."""
+    load = None
+    for i, l in enumerate(lines):
+        code = l.split("//")[0]
+        if not re.search(rf"\b{tile}\b", code) or i == call:
+            continue
+        m = TILE_LOAD_RE.match(code)
+        if m and m.group(2) == tile and load is None and loop_start < i < call:
+            load = i
+            continue
+        if TILE_DECL_RE.match(code):
+            continue
+        return None
+    if load is None or depths[load] != depths[call] or min(depths[load:call + 1]) < depths[call]:
+        return None
+    return load
+
+
+def _uses(lines: list[str], var: str) -> list[int]:
+    return [i for i, l in enumerate(lines) if re.search(rf"\b{var}\b", l.split("//")[0])]
+
+
+def _register_accumulators(fn: str, block_dim: int | None = None, defs: dict | None = None) -> str:
     """Keep a matmul accumulator in simdgroup registers across a loop (see tiles.WPM_REG_ACC).
 
     Applies to `wp::tile_matmul_acc(f, fa, fb, A, B, C, alpha, beta);` statements in a forward kernel
     when, in the innermost `while (true)` loop around them, C appears only as the C argument of such
     calls, alpha and beta are the constant 1, and the loop has no `return` (the write-back sits after
-    the loop, which every `break` reaches). Anything else is left as Warp generated it."""
+    the loop, which every `break` reaches). Anything else is left as Warp generated it.
+
+    Two further steps, when the types and shapes are ones the simdgroup path takes (float32, every dim a
+    multiple of 8, at most 16 fragments per simdgroup):
+      direct  A and B come from tile_loads used by nothing else: they are read straight from device
+              memory (mma_g) and their shared tiles are not allocated;
+      fused   also C = tile_zeros() before the loop and one tile_store(C) after it, and no other use:
+              C is never allocated; zero() and store_global() replace the init and the store.
+    The bytes removed are recorded in an ELIDED_MARK comment; runtime subtracts them from the arena."""
     if "_cuda_kernel_forward(" not in fn or "wp::tile_matmul_acc(" not in fn or "_wp_goto" in fn:
         return fn
+    defs = {} if defs is None else defs  # generated accumulator structs, by name; the caller emits them
     lines = fn.split("\n")
-    spans, open_, depth = [], [], 0
+    spans, open_, depth, depths = [], [], 0, []
     for i, l in enumerate(lines):
         code = l.split("//")[0]
+        depths.append(depth)
         if code.strip() == "while (true) {":
             open_.append((i, depth))
         depth += code.count("{") - code.count("}")
@@ -180,18 +353,87 @@ def _register_accumulators(fn: str) -> str:
         uses = [k for k, l in enumerate(body, s + 1) if re.search(rf"\b{c}\b", l.split("//")[0])]
         if uses != calls or any(re.search(r"\breturn\b", l.split("//")[0]) for l in body) or s in edits or e in edits:
             continue
-        args_ok = all(c not in [a.strip() for a in MATMUL_ACC_RE.match(lines[k]).group(2).split(",")][:5] for k in calls)
-        if not args_ok:
+        call_args = [[a.strip() for a in MATMUL_ACC_RE.match(lines[k]).group(2).split(",")] for k in calls]
+        if any(c in a[:5] for a in call_args):
             continue
         indent = lines[s][: len(lines[s]) - len(lines[s].lstrip())]
         acc = f"wpm_acc_{c}"
-        a0, b0 = [a.strip() for a in MATMUL_ACC_RE.match(lines[calls[0]]).group(2).split(",")][3:5]
-        edits[s] = (f"{indent}wp::wpm_acc_t<decltype({c}), decltype({a0}), decltype({b0})> {acc};  // matmul accumulator in registers\n"
-                    f"{indent}{acc}.load({c});\n", lines[s])
-        edits[e] = ("", f"{lines[e]}\n{indent}{acc}.store({c});")
-        for k in calls:
-            m = MATMUL_ACC_RE.match(lines[k])
-            edits[k] = ("", f"{m.group(1)}{acc}.mma({m.group(2)});")
+        a0, b0 = call_args[0][3:5]
+
+        # direct: every call's A and B are elidable float32 loads, and C's shape takes the simdgroup path
+        cdecl = _tile_decl(lines, c)
+        loads = [[_direct_load(lines, depths, s, k, t) for t in a[3:5]] for k, a in zip(calls, call_args)]
+        direct = (cdecl is not None and block_dim is not None and block_dim % 32 == 0
+                  and all(a[3] != a[4] and None not in ld for a, ld in zip(call_args, loads))
+                  and len({x for ld in loads for x in ld}) == 2 * len(calls))
+        if direct:
+            _, cty, cdt, cshape, cstride = cdecl
+            M, N = cshape if len(cshape) == 2 else (0, 0)
+            nsg = block_dim // 32
+            ru, rv, rounds = _mm_block(M // 8, N // 8, nsg) if M and N and M % 8 == 0 and N % 8 == 0 else (0, 0, 0)
+            direct = (cdt == "wp::float32" and M % 8 == 0 and N % 8 == 0 and M and N and ru > 0
+                      and cstride in ((N, 1), (1, M)))
+            for a, ld in zip(call_args, loads):
+                if not direct:
+                    break
+                ta = TILE_LOAD_RE.match(lines[ld[0]]).group(4).split(",")
+                tb = TILE_LOAD_RE.match(lines[ld[1]]).group(4).split(",")
+                if len(ta) != 5 or len(tb) != 5 or ta[0].strip() != "wp::float32" or tb[0].strip() != "wp::float32":
+                    direct = False
+                    break
+                (am, ak), (bk, bn) = (int(ta[3]), int(ta[4])), (int(tb[3]), int(tb[4]))
+                direct = am == M and bn == N and ak == bk and ak % 8 == 0
+        if not direct:
+            edits[s] = (f"{indent}wp::wpm_acc_t<decltype({c}), decltype({a0}), decltype({b0})> {acc};  // matmul accumulator in registers\n"
+                        f"{indent}{acc}.load({c});\n", lines[s])
+            edits[e] = ("", f"{lines[e]}\n{indent}{acc}.store({c});")
+            for k in calls:
+                m = MATMUL_ACC_RE.match(lines[k])
+                edits[k] = ("", f"{m.group(1)}{acc}.mma({m.group(2)});")
+            continue
+
+        # fused: C = tile_zeros(...) before the loop, a single tile_store(..., C) after, nothing else
+        cuses = _uses(lines, c)
+        init = [i for i in cuses if i < s and TILE_ZEROS_RE.match(lines[i]) and TILE_ZEROS_RE.match(lines[i]).group(1) == c]
+        store = [i for i in cuses if i > e and TILE_STORE_RE.match(lines[i]) and TILE_STORE_RE.match(lines[i]).group(5) == c]
+        fused = (len(init) == 1 and len(store) == 1 and depths[init[0]] == depths[s] == depths[store[0]]
+                 and min(depths[init[0]:store[0] + 1]) >= depths[s]
+                 and sorted(cuses) == sorted([cdecl[0], init[0], store[0], *calls]))
+
+        elided = set()
+        ab_types = {}
+        for a, ld in zip(call_args, loads):
+            for t, li in zip(a[3:5], ld):
+                d = _tile_decl(lines, t)
+                ab_types[t] = d[1]
+                if d[0] not in edits:
+                    edits[d[0]] = ("", f"{indent}// {t}: read straight from device memory (direct matmul operand)")
+                    elided.add(t)
+                edits[li] = ("", TILE_LOAD_RE.sub(rf"\1auto wpm_g_{t} = \3", lines[li]))
+        sname = f"wpm_acc_{M}x{N}_{ru}x{rv}x{rounds}_s{nsg}"
+        if sname not in defs:
+            defs[sname] = _acc_struct(sname, M, N, nsg, ru, rv, rounds)
+        for k, a in zip(calls, call_args):
+            edits[k] = ("", f"{MATMUL_ACC_RE.match(lines[k]).group(1)}{acc}.mma_g(wpm_g_{a[3]}, wpm_g_{a[4]});")
+        head = f"{indent}wp::{sname} {acc};  // matmul accumulator in registers ({rounds} x {ru}x{rv} fragments per simdgroup)\n"
+        if fused:
+            edits[cdecl[0]] = ("", f"{indent}// {c}: kept in simdgroup registers, never in threadgroup memory")
+            edits[init[0]] = ("", f"{indent}// {c} = 0: {acc}.zero() below")
+            m = TILE_STORE_RE.match(lines[store[0]])
+            edits[store[0]] = ("", f"{m.group(1)}{acc}.store_global({m.group(2)}, {m.group(3)}, {m.group(4)});")
+            elided.add(c)
+            edits[s] = (head + f"{indent}{acc}.zero();\n", lines[s])
+        else:
+            edits[s] = (head + f"{indent}{acc}.load({c});\n", lines[s])
+            edits[e] = ("", f"{lines[e]}\n{indent}{acc}.store({c});")
+        nbytes = 0
+        for t in elided:
+            shape = _tile_decl(lines, t)[3]
+            n = 4
+            for d in shape:
+                n *= d
+            nbytes += (n + 15) // 16 * 16
+        edits[s] = (f"{indent}{ELIDED_MARK}{nbytes}\n" + edits[s][0], edits[s][1])
     if not edits:
         return fn
     return "\n".join(edits[i][0] + edits[i][1] if i in edits else l for i, l in enumerate(lines))
@@ -278,5 +520,12 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     gen = _rewrite_loops(gen)
     gen = "".join(_structure_gotos(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
     if "tile_matmul_acc(" in gen:
-        gen = "".join(_register_accumulators(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
+        bd = re.search(r"#define WP_TILE_BLOCK_DIM (\d+)", src)
+        defs: dict[str, str] = {}
+        parts = []
+        for part in re.split(r"(?m)(?<=^\}\n)", gen):
+            before = set(defs)
+            part = _register_accumulators(part, int(bd.group(1)) if bd else None, defs)
+            parts.append("".join(defs[k] for k in defs if k not in before) + part)  # each struct before its first use
+        gen = "".join(parts)
     return head + gen, kernels
