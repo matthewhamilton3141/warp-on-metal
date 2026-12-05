@@ -55,12 +55,14 @@ def qualify(line: str, name: str = "") -> str:
     return code + sep + comment
 
 # Dropped wherever they appear in code (comments are stripped first): types and constructs Metal lacks.
-# goto: Metal forbids it; in the headers it only appears in hand-written adjoints (backward pass is off).
+# goto: Metal forbids it. Adjoints pasted from Warp's codegen (`goto labelK` for early returns) are
+# rewritten structurally first (see filter_chunks); anything still using goto after that is dropped.
 DROP = re.compile(r"\bgoto\b|\bhalf\b|float16|bfloat16|__device__|asm\s*\(|__nv_|__half|llabs|fixedarray_t|print\(u?long \w+(, u?long \w+)?\)")
 # fp64: Apple GPUs have none. A declaration whose *signature* uses it is dropped (its float overload
 # remains); fp64 *locals* inside a body (e.g. the 4x4 inverse's accumulators) are rewritten to float.
 FP64 = re.compile(r"\bdouble\b|\bfloat64\b|\b(?:vec[234]|mat(?:22|33|44)|quat|transform|spatial_vector|spatial_matrix)d\b")
 COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+GOTO_LABEL = re.compile(r"\bgoto label\d+;")
 
 def chunks(text: str):
     """Split C++ into top-level declarations by brace depth (good enough for Warp's style)."""
@@ -101,6 +103,13 @@ def filter_chunks(text: str, stats) -> str:
         if c.lstrip().startswith("#") or re.match(r"\s*(namespace\s+\w+\s*\{|\}\s*//)", c):
             out.append(c); continue
         code = COMMENT.sub("", c)
+        if GOTO_LABEL.search(code):  # e.g. adj_closest_point_to_triangle (intersect.h), generated-code layout
+            from .codegen import _structure_gotos
+            try:
+                c = _structure_gotos(c)
+                code = COMMENT.sub("", c)
+            except NotImplementedError:
+                pass  # left with goto: dropped below
         m = DROP.search(code)
         if not m and FP64.search(code.split("{", 1)[0]):
             m = FP64.search(code.split("{", 1)[0])
@@ -197,6 +206,21 @@ def add_device_twins(text: str) -> str:
     return DEVICE_TWIN.sub(twin, text)
 
 
+# Warp's generic `T& operator+=(T& a, const T& b)` (and -=) can't deduce T when b is an array element
+# (`device T&`), as in array.h's adjoints: `adj_value += g` with `T device& g = index(adj_buf, i)`.
+# Add overloads taking a device rhs; add()/sub() take thread refs, so copy the element first.
+DEVICE_RHS_OPS = re.compile(r"template <typename T> CUDA_CALLABLE inline T thread& operator(?P<op>[+-])=\(T thread& a, const T thread& b\)\n\{\n    a = (?P<fn>add|sub)\(a, b\);\n    return a;\n\}")
+
+
+def add_device_rhs_ops(text: str) -> str:
+    def twin(m):
+        return (m.group(0) + f"\ntemplate <typename T> CUDA_CALLABLE inline T thread& operator{m.group('op')}=(T thread& a, const T device& b)"
+                f"\n{{\n    T b_ = b;\n    a = {m.group('fn')}(a, b_);\n    return a;\n}}")
+    out, n = DEVICE_RHS_OPS.subn(twin, text)
+    assert n == 2, f"expected Warp's generic += and -= templates, found {n}"
+    return out
+
+
 _HEADER = None
 
 
@@ -205,7 +229,7 @@ def build_header() -> str:
     global _HEADER
     if _HEADER is None:
         seen.clear(); STATS.clear(); DROPPED.clear()
-        _HEADER = PRELUDE + add_device_twins(filter_chunks(inline("builtin.h"), STATS))
+        _HEADER = PRELUDE + add_device_rhs_ops(add_device_twins(filter_chunks(inline("builtin.h"), STATS)))
     return _HEADER
 
 
