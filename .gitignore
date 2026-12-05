@@ -4,3 +4,4 @@ spike/hdr/
 .DS_Store
 build/
 demo/out/
+.worktrees/
