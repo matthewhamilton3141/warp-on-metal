@@ -73,8 +73,10 @@ Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
 
 ```sh
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python warp-lang numpy pyobjc-framework-Metal pytest
-.venv/bin/python -m pytest -q tests
+uv pip install --python .venv/bin/python -e ".[test]"
+.venv/bin/python -m pytest -q
 ```
 
-Optional: `pyobjc-framework-MetalPerformanceShaders` for the MPS reference number; Newton for `demo/newton_cloth.py`.
+`warp-lang` is pinned to the release the translator is tested against (1.20.0). Optional: `.[bench]` adds MPS for the reference GEMM number; install Newton for `demo/newton_cloth.py` and its coverage test (skipped without it).
+
+Licensed under Apache-2.0 (see `LICENSE`), like Warp.

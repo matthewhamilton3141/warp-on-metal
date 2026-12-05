@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "warp-metal"
+version = "0.1.0"
+description = "Run NVIDIA Warp kernels on the Apple GPU through Metal"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+classifiers = [
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    # The translator rewrites Warp's generated code and native headers as text, so it is pinned to
+    # the Warp release it is tested against. Bump together with a full test run.
+    "warp-lang==1.20.0",
+    "numpy",
+    "pyobjc-framework-Metal",
+]
+
+[project.optional-dependencies]
+test = ["pytest", "pillow"]  # pillow: Warp's fluid optimisation example, used by test_adjoints
+bench = ["pyobjc-framework-MetalPerformanceShaders"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["warp_metal"]
+
+[tool.hatch.build.targets.sdist]
+include = ["warp_metal", "tests", "bench", "demo/*.py", "demo/README.md", "examples", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
