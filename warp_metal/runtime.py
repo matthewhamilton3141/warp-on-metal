@@ -14,6 +14,7 @@ Contract (public API, re-exported by warp_metal/__init__.py):
     is_metal_array(a) -> bool
     launch(kernel, dim, inputs=(), outputs=(), block_dim=256,
            adj_inputs=(), adj_outputs=(), adjoint=False)  adjoint=True runs the backward kernel
+    launch_tiled(kernel, dim, inputs=(), outputs=(), block_dim=256)   tile kernels (wp.tile_*)
     synchronize()                        wait for all launched work
     install() / uninstall()              opt-in: device="metal" for wp.launch / wp.zeros / ...
 
@@ -50,10 +51,10 @@ import struct
 import Metal
 import numpy as np
 import warp as wp
-from warp._src.context import pack_arg
+from warp._src.context import _build_launch_bounds_from_tuple, pack_arg
 from warp._src.types import array_t, indexedarray_t, launch_bounds_t, type_size_in_bytes, type_to_warp
 
-from . import headers
+from . import headers, tiles
 from .codegen import cuda_source, to_msl
 
 HEADER = headers.build_header()
@@ -196,17 +197,29 @@ wp.array._alloc_grad = _alloc_grad
 
 # ---------------------------------------------------------------- compile cache
 _libraries: dict[str, object] = {}  # sha of MSL source -> MTLLibrary (one per Warp module version)
-# (id(kernel), adjoint) -> (kernel, pipeline, msl); kernel kept alive so ids aren't reused
+# (id(kernel), adjoint, block_dim or None) -> (kernel, _Pipe); kernel kept alive so ids aren't reused
 _pipelines: dict[tuple, tuple] = {}
 
 
-def _pipeline(kernel, adjoint: bool = False):
-    """Forward pipelines come from a forward-only build of the module; the backward pipeline from a
-    second build with enable_backward, made on the first adjoint launch."""
-    hit = _pipelines.get((id(kernel), adjoint))
-    if hit is not None and hit[0] is kernel:
-        return hit[1]
-    msl, entries = to_msl(cuda_source(kernel, backward=adjoint), HEADER)
+class _Pipe:
+    """A compiled kernel. Tile kernels are compiled per block_dim (WP_TILE_BLOCK_DIM is baked into the
+    module) and carry the threadgroup arena size their launches must set."""
+
+    __slots__ = ("pso", "msl", "tiled", "arena")
+
+    def __init__(self, pso, msl, tiled, arena):
+        self.pso, self.msl, self.tiled, self.arena = pso, msl, tiled, arena
+
+
+def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
+    """Forward pipelines come from a forward-only build of the kernel; the backward pipeline from a
+    second build with enable_backward, made on the first adjoint launch. Non-tile kernels don't depend
+    on block_dim: one variant each, stored under None."""
+    for key in ((id(kernel), adjoint, None), (id(kernel), adjoint, block_dim)):
+        hit = _pipelines.get(key)
+        if hit is not None and hit[0] is kernel:
+            return hit[1]
+    msl, entries = to_msl(cuda_source(kernel, backward=adjoint, block_dim=block_dim), HEADER)
     suffix = "_cuda_kernel_backward" if adjoint else "_cuda_kernel_forward"
     name = next((n for n in entries if n.startswith(kernel.key + "_") and n.endswith(suffix)), None)
     if name is None:
@@ -222,8 +235,22 @@ def _pipeline(kernel, adjoint: bool = False):
     pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_(name), None)
     if pso is None:
         raise RuntimeError(f"pipeline creation failed for {kernel.key!r}: {err}")
-    _pipelines[(id(kernel), adjoint)] = (kernel, pso, msl)
-    return pso
+    tiled = "_wp_smem [[threadgroup(0)]]" in msl
+    arena = 0
+    if tiled:
+        limit = int(dev.maxThreadgroupMemoryLength())
+        try:
+            generated = msl.split(tiles.build_tile_header(), 1)[-1]  # the module's own code, headers excluded
+            arena = tiles.arena_bytes(block_dim, kernel.adj.get_total_required_shared(), limit,
+                                      scratch=tiles.scratch_bytes(generated, block_dim))
+        except RuntimeError as e:
+            raise RuntimeError(f"kernel {kernel.key!r}: {e}. Use smaller tiles or a smaller block_dim.") from None
+        if block_dim > int(pso.maxTotalThreadsPerThreadgroup()):
+            raise RuntimeError(f"kernel {kernel.key!r}: block_dim={block_dim} exceeds this pipeline's limit of "
+                               f"{pso.maxTotalThreadsPerThreadgroup()} threads per threadgroup")
+    pipe = _Pipe(pso, msl, tiled, arena)
+    _pipelines[(id(kernel), adjoint, block_dim if tiled else None)] = (kernel, pipe)
+    return pipe
 
 
 # ---------------------------------------------------------------- argument packing
@@ -286,8 +313,9 @@ _SCALAR_FMT = {
 class _Plan:
     """Per (kernel, launch ndim): pipeline, params struct layout and per-argument packers."""
 
-    def __init__(self, kernel, pso, values, slots):
-        self.pso = pso
+    def __init__(self, kernel, pipe, values, slots):
+        self.pipe = pipe
+        self.pso = pso = pipe.pso
         self.max_tg = int(pso.maxTotalThreadsPerThreadgroup())
         cls = type("Params", (ctypes.Structure,), {"_fields_": [(n, type(c)) for n, c in values]})
         self.size = ctypes.sizeof(cls)
@@ -307,11 +335,16 @@ _plans: dict[tuple, _Plan] = {}
 _bounds_bytes: dict[tuple, tuple[bytes, int]] = {}
 
 
-def _bounds(dim):
-    key = (dim,) if isinstance(dim, (int, np.integer)) else tuple(dim)
+def _bounds(dim, kernel_dim=None):
+    key = ((dim,) if isinstance(dim, (int, np.integer)) else tuple(dim), kernel_dim)
     hit = _bounds_bytes.get(key)
     if hit is None:
-        b = launch_bounds_t(tuple(int(d) for d in key))
+        dims = tuple(int(d) for d in key[0])
+        if kernel_dim is not None and len(dims) > kernel_dim:
+            # extra trailing dims (launch_tiled's block_dim) share coordinates, exactly as in Warp
+            b = _build_launch_bounds_from_tuple(dims, kernel_dim)
+        else:
+            b = launch_bounds_t(dims)
         hit = (bytes(b), int(b.size), b)
         _bounds_bytes[key] = hit
     return hit
@@ -436,20 +469,21 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256, adj_inputs=(), adj
     else:
         slots = _forward_slots(kernel)
 
-    dim_raw, n, bounds = _bounds(dim)
+    pipe = _pipeline(kernel, block_dim, adjoint)  # runs codegen first: it sets kernel.adj.kernel_dim
+    dim_raw, n, bounds = _bounds(dim, kernel.adj.kernel_dim)
     if n == 0:
         return
 
     used: dict[int, object] = {}
-    key = (id(kernel), len(bounds.shape), adjoint)
-    plan = _plans.get(key)
-    if plan is None or plan.pso is not _pipeline(kernel, adjoint):
+    plan_key = (id(kernel), len(bounds.shape), adjoint, block_dim if pipe.tiled else None)
+    plan = _plans.get(plan_key)
+    if plan is None or plan.pipe is not pipe:
         # first launch: pack everything through Warp, then remember the layout
         values = [("dim", bounds)]
         for i, ((arg, adj), v) in enumerate(zip(slots, args)):
             values.append((f"a{i}", _patch(pack_arg(kernel, arg.type, arg.label, v, "cpu", adj), used)))
-        plan = _Plan(kernel, _pipeline(kernel, adjoint), values, slots)
-        _plans[key] = plan
+        plan = _Plan(kernel, pipe, values, slots)
+        _plans[plan_key] = plan
         _pipelines_keepalive[id(kernel)] = kernel
 
     raw = bytearray(plan.size)
@@ -486,9 +520,17 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256, adj_inputs=(), adj
             enc.useResource_usage_(buf, _RW)
             s.resident.add(key)
             s.keep.append(buf)
-    tg = block_dim if block_dim <= plan.max_tg else plan.max_tg
-    if tg > n:
-        tg = n
+    if pipe.tiled:
+        # tile kernels cooperate across exactly block_dim threads, with the shared arena at threadgroup 0
+        if n % block_dim:
+            raise ValueError(f"tile kernel {kernel.key!r}: launch size {n} is not a multiple of block_dim={block_dim}; "
+                             "use warp_metal.launch_tiled()")
+        enc.setThreadgroupMemoryLength_atIndex_(pipe.arena, 0)
+        tg = block_dim
+    else:
+        tg = block_dim if block_dim <= plan.max_tg else plan.max_tg
+        if tg > n:
+            tg = n
     enc.dispatchThreads_threadsPerThreadgroup_((n, 1, 1), (max(1, tg), 1, 1))
     s.dispatches += 1
     if s.dispatches >= AUTO_FLUSH_DISPATCHES:
@@ -502,6 +544,14 @@ def _forward_slots(kernel):
 def _adjoint_slots(kernel):
     """Backward entry params after `dim`: the forward args, then one adjoint per arg (Warp's order)."""
     return [(a, False) for a in kernel.adj.args] + [(a, True) for a in kernel.adj.args]
+
+
+def launch_tiled(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
+    """Like wp.launch_tiled: each point of `dim` gets a block of `block_dim` cooperating threads."""
+    dims = [dim] if isinstance(dim, (int, np.integer)) else list(dim)
+    if len(dims) > 3:
+        raise RuntimeError("launch_tiled() requires a grid with fewer than 4 dimensions")
+    launch(kernel, [*dims, block_dim], inputs, outputs, block_dim=block_dim)
 
 
 _RW = Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite
@@ -658,7 +708,8 @@ def install() -> None:
         setattr(warp, name, fn)
 
     o = dict((n, getattr(warp, n)) for n in
-             ("launch", "zeros", "empty", "full", "zeros_like", "empty_like", "full_like", "clone", "from_numpy"))
+             ("launch", "launch_tiled", "zeros", "empty", "full", "zeros_like", "empty_like", "full_like", "clone",
+              "from_numpy"))
 
     def launch_(kernel, dim, inputs=(), outputs=(), adj_inputs=(), adj_outputs=(), device=None, stream=None,
                 adjoint=False, record_tape=True, record_cmd=False, max_blocks=0, block_dim=None):
@@ -678,6 +729,15 @@ def install() -> None:
         return o["launch"](kernel, dim, inputs, outputs, adj_inputs, adj_outputs, device=device, stream=stream,
                            adjoint=adjoint, record_tape=record_tape, record_cmd=record_cmd,
                            max_blocks=max_blocks, block_dim=block_dim)
+
+    def launch_tiled_(kernel, dim=None, inputs=(), outputs=(), *args, device=None, block_dim=None, **kwargs):
+        if _is_metal(device):
+            if args or kwargs.get("adjoint"):
+                raise NotImplementedError("warp_metal: adjoint launches are not supported")
+            return launch_tiled(kernel, dim, inputs, outputs, block_dim=block_dim or 256)
+        synchronize()
+        return o["launch_tiled"](kernel, *args, dim=dim, inputs=inputs, outputs=outputs, device=device,
+                                 block_dim=block_dim, **kwargs)
 
     def zeros_(shape=0, dtype=float, device=None, requires_grad=False, *a, **k):
         if _is_metal(device):
@@ -724,7 +784,7 @@ def install() -> None:
             return from_numpy(data, dtype, requires_grad=requires_grad)
         return o["from_numpy"](arr, dtype, shape, device, requires_grad, *a, **k)
 
-    for name, fn in (("launch", launch_), ("zeros", zeros_), ("empty", empty_), ("full", full_),
+    for name, fn in (("launch", launch_), ("launch_tiled", launch_tiled_), ("zeros", zeros_), ("empty", empty_), ("full", full_),
                      ("zeros_like", zeros_like_), ("empty_like", empty_like_), ("full_like", full_like_),
                      ("clone", clone_), ("from_numpy", from_numpy_)):
         fn.__wrapped__ = o[name]
