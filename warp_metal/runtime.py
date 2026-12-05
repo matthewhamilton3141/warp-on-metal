@@ -7,21 +7,46 @@ Warp also sees as ordinary CPU arrays, so CPU and GPU touch the same memory, no 
 Contract (public API, re-exported by warp_metal/__init__.py):
     empty(shape, dtype) -> wp.array      Warp CPU array backed by a shared MTLBuffer
     zeros(shape, dtype) -> wp.array
+    full(shape, value, dtype) -> wp.array
     from_numpy(a, dtype) -> wp.array
+    clone(src, dtype=None) -> wp.array   copy of a wp.array or numpy array into Metal memory
+    copy(dest, src)                      element copy between arrays of the same shape (syncs first)
+    is_metal_array(a) -> bool
     launch(kernel, dim, inputs=(), outputs=(), block_dim=256)
     synchronize()                        wait for all launched work
+    install() / uninstall()              opt-in: device="metal" for wp.launch / wp.zeros / ...
+
+Ordering and sync
+-----------------
+Launches are asynchronous. Each launch is encoded into one open compute command encoder
+(serial dispatch type) on the pending command buffer, with a buffer-scope memory barrier
+between dispatches, so a launch always sees the writes of every earlier launch. The pending
+command buffer is committed (without waiting) every AUTO_FLUSH_DISPATCHES dispatches, so the
+GPU starts working on long launch sequences early; command buffers on the one queue run in
+commit order. synchronize() commits whatever is pending and waits for everything, raising
+any GPU error.
+
+arr.zero_() and arr.fill_(v) on contiguous Metal arrays run on the GPU in stream order (async), so
+they need no synchronize() around them.
+
+CPU reads and writes of Metal-backed arrays must happen after synchronize(). To make the
+common mistake harmless, wp.array.numpy(), .list() and the numpy array interface synchronize
+first when GPU work is outstanding (one global flag check otherwise). A numpy view taken
+earlier and read later is not protected.
 """
 
 from __future__ import annotations
 
+import bisect
 import ctypes
-import pathlib
+import hashlib
+import struct
 
 import Metal
 import numpy as np
 import warp as wp
 from warp._src.context import pack_arg
-from warp._src.types import launch_bounds_t
+from warp._src.types import array_t, indexedarray_t, launch_bounds_t, type_size_in_bytes, type_to_warp
 
 from . import headers
 from .codegen import cuda_source, to_msl
@@ -31,92 +56,599 @@ HEADER = headers.build_header()
 dev = Metal.MTLCreateSystemDefaultDevice()
 queue = dev.newCommandQueue()
 
+AUTO_FLUSH_DISPATCHES = 256  # commit (not wait) the pending command buffer after this many dispatches
+MAX_INLINE_PARAM_BYTES = 4096  # setBytes limit; larger param structs go through a temporary buffer
+
 # ---------------------------------------------------------------- memory
-_buffers: list[tuple[int, int, object]] = []  # (cpu_base, length, MTLBuffer)
+# Registry of live Metal allocations, sorted by CPU base address for bisect lookup.
+_bases: list[int] = []
+_allocs: dict[int, tuple[int, object, int]] = {}  # base -> (length, MTLBuffer, gpu base address)
 
 
-def empty(shape, dtype) -> wp.array:
-    """A Warp CPU array whose memory is a shared MTLBuffer (unified memory, zero-copy)."""
-    shape = (shape,) if isinstance(shape, int) else tuple(shape)
-    n = int(np.prod(shape)) * wp._src.types.type_size_in_bytes(dtype)
-    buf = dev.newBufferWithLength_options_(max(n, 16), Metal.MTLResourceStorageModeShared)
-    base = np.frombuffer(buf.contents().as_buffer(buf.length()), dtype=np.uint8).__array_interface__["data"][0]
-    _buffers.append((base, buf.length(), buf))
-    return wp.array(ptr=base, dtype=dtype, shape=shape, device="cpu")
+def _register(base: int, length: int, buf) -> None:
+    i = bisect.bisect_left(_bases, base)
+    _bases.insert(i, base)
+    _allocs[base] = (length, buf, int(buf.gpuAddress()))
 
 
-def zeros(shape, dtype) -> wp.array:
+def _unregister(base: int) -> None:
+    if _allocs.pop(base, None) is not None:
+        i = bisect.bisect_left(_bases, base)
+        if i < len(_bases) and _bases[i] == base:
+            del _bases[i]
+
+
+def _lookup(cpu_ptr: int):
+    """(gpu_address, MTLBuffer) for a CPU pointer inside a live Metal allocation, else None."""
+    i = bisect.bisect_right(_bases, cpu_ptr) - 1
+    if i < 0:
+        return None
+    base = _bases[i]
+    length, buf, gpu = _allocs[base]
+    if cpu_ptr >= base + length:
+        return None
+    return gpu + (cpu_ptr - base), buf
+
+
+def _shape_tuple(shape) -> tuple[int, ...]:
+    return (int(shape),) if isinstance(shape, (int, np.integer)) else tuple(int(s) for s in shape)
+
+
+def empty(shape, dtype=float) -> wp.array:
+    """A Warp CPU array whose memory is a shared MTLBuffer (unified memory, zero-copy).
+
+    The buffer lives exactly as long as the array (and its views, which keep the parent alive);
+    launches in flight keep their own reference until they complete.
+    """
+    shape = _shape_tuple(shape)
+    nbytes = int(np.prod(shape, dtype=np.int64)) * type_size_in_bytes(dtype)
+    buf = dev.newBufferWithLength_options_(max(nbytes, 16), Metal.MTLResourceStorageModeShared)
+    if buf is None:
+        raise MemoryError(f"Metal could not allocate {nbytes} bytes")
+    length = buf.length()
+    base = np.frombuffer(buf.contents().as_buffer(length), dtype=np.uint8).__array_interface__["data"][0]
+    _register(base, length, buf)
+
+    def deleter(ptr, size, _buf=buf, _base=base):  # closure keeps the MTLBuffer alive with the array
+        _unregister(_base)
+
+    return wp.array(ptr=base, dtype=dtype, shape=shape, device="cpu", deleter=deleter)
+
+
+def zeros(shape, dtype=float) -> wp.array:
     arr = empty(shape, dtype)
-    arr.numpy().view(np.uint8)[...] = 0
+    _np_view(arr).view(np.uint8)[...] = 0
     return arr
 
 
-def from_numpy(a: np.ndarray, dtype) -> wp.array:
-    shape = a.shape if getattr(dtype, "_length_", 1) == 1 else a.shape[:-1]
+def full(shape, value, dtype=float) -> wp.array:
     arr = empty(shape, dtype)
-    arr.numpy()[...] = a
+    scalar = getattr(dtype, "_wp_scalar_type_", None) or type_to_warp(dtype)
+    v = np.asarray(value, dtype=wp.dtype_to_numpy(scalar))
+    _np_view(arr)[...] = v
     return arr
 
 
-def _gpu_address(cpu_ptr: int):
-    for base, length, buf in _buffers:
-        if base <= cpu_ptr < base + length:
-            return buf.gpuAddress() + (cpu_ptr - base), buf
-    raise ValueError("array is not backed by a Metal buffer; allocate it with warp_metal.empty()")
+def from_numpy(a, dtype=None) -> wp.array:
+    a = np.asarray(a)
+    if dtype is None:
+        dtype = wp.dtype_from_numpy(a.dtype)
+    length = getattr(dtype, "_length_", 1)
+    shape = dtype._shape_ if hasattr(dtype, "_shape_") else None
+    if length == 1:
+        arr_shape = a.shape
+    elif shape is not None and len(shape) == 2 and a.shape[-2:] == tuple(shape):
+        arr_shape = a.shape[:-2]  # matrices given as (..., rows, cols)
+    else:
+        arr_shape = a.shape[:-1]  # vectors / transforms / flat matrices given as (..., length)
+    arr = empty(arr_shape, dtype)
+    _np_view(arr)[...] = a.reshape(_np_view(arr).shape)
+    return arr
 
 
-# ---------------------------------------------------------------- launch
-_cache: dict[int, tuple] = {}
+def clone(src, dtype=None) -> wp.array:
+    """Copy a wp.array (any device) or numpy array into a new Metal-backed array."""
+    if isinstance(src, wp.array):
+        return from_numpy(src.numpy(), dtype or src.dtype)
+    return from_numpy(src, dtype)
 
 
-def synchronize():
-    """Launches are synchronous for now; kept so callers can be written against the async contract."""
+def copy(dest: wp.array, src) -> None:
+    """Copy src (wp.array or numpy) into dest elementwise. Synchronizes first."""
+    synchronize()
+    data = src.numpy() if isinstance(src, wp.array) else np.asarray(src)
+    view = _np_view(dest)
+    view[...] = data.reshape(view.shape)
 
 
-def launch(kernel, dim, inputs=(), outputs=(), block_dim=256):
-    inputs = list(inputs) + list(outputs)
-    block = block_dim
-    key = id(kernel)
-    if key not in _cache:
-        msl, kernels = to_msl(cuda_source(kernel), HEADER)
-        name = next(n for n in kernels if n.startswith(kernel.key + "_"))
-        opts = Metal.MTLCompileOptions.new()
-        lib, err = dev.newLibraryWithSource_options_error_(msl, opts, None)
+def is_metal_array(a) -> bool:
+    return isinstance(a, wp.array) and a.ptr is not None and _lookup(a.ptr) is not None
+
+
+# ---------------------------------------------------------------- compile cache
+_libraries: dict[str, object] = {}  # sha of MSL source -> MTLLibrary (one per Warp module version)
+_pipelines: dict[int, tuple] = {}  # id(kernel) -> (kernel, pipeline, msl); kernel kept alive so ids aren't reused
+
+
+def _pipeline(kernel):
+    hit = _pipelines.get(id(kernel))
+    if hit is not None and hit[0] is kernel:
+        return hit[1]
+    msl, entries = to_msl(cuda_source(kernel), HEADER)
+    name = next((n for n in entries if n.startswith(kernel.key + "_")), None)
+    if name is None:
+        raise RuntimeError(f"kernel {kernel.key!r} not found in generated module (entries: {list(entries)})")
+    digest = hashlib.sha1(msl.encode()).hexdigest()
+    lib = _libraries.get(digest)
+    if lib is None:
+        lib, err = dev.newLibraryWithSource_options_error_(msl, Metal.MTLCompileOptions.new(), None)
         if lib is None:
-            raise RuntimeError(f"MSL compile failed:\n{err.localizedDescription()}\n---\n{msl}")
-        pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_(name), None)
-        if pso is None:
-            raise RuntimeError(str(err))
-        _cache[key] = (pso, msl)
-    pso, _ = _cache[key]
+            raise RuntimeError(f"MSL compile failed for kernel {kernel.key!r}:\n{err.localizedDescription()}")
+        _libraries[digest] = lib
+    pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_(name), None)
+    if pso is None:
+        raise RuntimeError(f"pipeline creation failed for {kernel.key!r}: {err}")
+    _pipelines[id(kernel)] = (kernel, pso, msl)
+    return pso
 
-    # pack args with Warp's own host-side ctypes, then patch array pointers to GPU addresses
-    bounds = launch_bounds_t(dim)
-    values, used = [("dim", bounds)], []
-    for arg, v in zip(kernel.adj.args, inputs):
-        c = pack_arg(kernel, arg.type, arg.label, v, "cpu")
-        if isinstance(c, wp._src.types.array_t) and c.data:
-            c = type(c).from_buffer_copy(c)  # Warp caches the descriptor; don't patch it in place
-            c.data, buf = _gpu_address(c.data)
-            used.append(buf)
-        values.append((arg.label, c))
 
-    class Params(ctypes.Structure):
-        _fields_ = [(n, type(c)) for n, c in values]
+# ---------------------------------------------------------------- argument packing
+def _patch_ptr(ptr: int, used: dict) -> int:
+    hit = _lookup(ptr)
+    if hit is None:
+        raise ValueError(
+            "array is not backed by a Metal buffer; allocate it with warp_metal.empty()/zeros()/from_numpy() "
+            "or copy it with warp_metal.clone()"
+        )
+    gpu, buf = hit
+    used[id(buf)] = buf
+    return gpu
 
-    p = Params(*[c for _, c in values])
-    raw = bytes(p)
 
-    cb = queue.commandBuffer()
-    enc = cb.computeCommandEncoder()
+def _patch(c, used: dict):
+    """Return a copy of ctypes arg `c` with every array pointer rewritten to a GPU address.
+
+    Warp caches array descriptors, so never mutate `c` in place.
+    """
+    if isinstance(c, array_t):
+        out = array_t.from_buffer_copy(c)
+        if out.data:
+            out.data = _patch_ptr(out.data, used)
+        if out.grad:  # gradients are only usable on the GPU if they are Metal-backed too
+            hit = _lookup(out.grad)
+            out.grad = _patch_ptr(out.grad, used) if hit else 0
+        return out
+    if isinstance(c, indexedarray_t):
+        out = indexedarray_t.from_buffer_copy(c)
+        out.data = _patch(c.data, used)
+        for i in range(len(out.indices)):
+            if out.indices[i]:
+                out.indices[i] = _patch_ptr(out.indices[i], used)
+        return out
+    if isinstance(c, ctypes.Structure):
+        out = type(c).from_buffer_copy(c)
+        for name, ftype in getattr(type(c), "_fields_", ()):
+            if isinstance(ftype, type) and issubclass(ftype, (ctypes.Structure, ctypes.Array)):
+                v = getattr(c, name)
+                pv = _patch(v, used)
+                if pv is not v:
+                    setattr(out, name, pv)
+        return out
+    if isinstance(c, ctypes.Array) and issubclass(getattr(type(c), "_type_", int), ctypes.Structure):
+        out = type(c).from_buffer_copy(c)
+        for i in range(len(c)):
+            out[i] = _patch(c[i], used)
+        return out
+    return c
+
+
+_SCALAR_FMT = {
+    ctypes.c_float: "f", ctypes.c_double: "d", ctypes.c_bool: "?",
+    ctypes.c_int8: "b", ctypes.c_uint8: "B", ctypes.c_int16: "h", ctypes.c_uint16: "H",
+    ctypes.c_int32: "i", ctypes.c_uint32: "I", ctypes.c_int64: "q", ctypes.c_uint64: "Q",
+}
+
+
+class _Plan:
+    """Per (kernel, launch ndim): pipeline, params struct layout and per-argument packers."""
+
+    def __init__(self, kernel, pso, values):
+        self.pso = pso
+        self.max_tg = int(pso.maxTotalThreadsPerThreadgroup())
+        cls = type("Params", (ctypes.Structure,), {"_fields_": [(n, type(c)) for n, c in values]})
+        self.size = ctypes.sizeof(cls)
+        self.fields = [(getattr(cls, n).offset, getattr(cls, n).size) for n, _ in values]
+        self.kinds = []  # per kernel arg: ("array", key) | ("scalar", struct) | ("other", None)
+        for arg, (_, c) in zip(kernel.adj.args, values[1:]):
+            t = arg.type
+            if wp._src.types.is_array(t) and type(c) is array_t and wp._src.types.concrete_array_type(t) is wp.array:
+                self.kinds.append(("array", (t.dtype, t.ndim)))
+            elif type(c) in _SCALAR_FMT and getattr(t, "_type_", None) is type(c) and t not in (wp.float16, wp.bfloat16):
+                self.kinds.append(("scalar", struct.Struct("<" + _SCALAR_FMT[type(c)])))
+            else:
+                self.kinds.append(("other", None))
+
+
+_plans: dict[tuple, _Plan] = {}
+_bounds_bytes: dict[tuple, tuple[bytes, int]] = {}
+
+
+def _bounds(dim):
+    key = (dim,) if isinstance(dim, (int, np.integer)) else tuple(dim)
+    hit = _bounds_bytes.get(key)
+    if hit is None:
+        b = launch_bounds_t(tuple(int(d) for d in key))
+        hit = (bytes(b), int(b.size), b)
+        _bounds_bytes[key] = hit
+    return hit
+
+
+def _pack_array(kernel, arg, key, v, used):
+    """Patched array_t bytes for wp.array `v`, cached on the array (ptr and grad identity checked)."""
+    cache = v.__dict__.get("_wm_desc")
+    if cache is not None:
+        hit = cache.get(key)
+        if hit is not None and hit[0] == v.ptr and hit[1] is v._grad:
+            for buf in hit[3]:
+                used[id(buf)] = buf
+            return hit[2]
+    else:
+        cache = v._wm_desc = {}
+    mine: dict[int, object] = {}
+    c = _patch(pack_arg(kernel, arg.type, arg.label, v, "cpu"), mine)
+    raw = bytes(c)
+    cache[key] = (v.ptr, v._grad, raw, tuple(mine.values()))
+    used.update(mine)
+    return raw
+
+
+# ---------------------------------------------------------------- command stream
+class _Stream:
+    def __init__(self):
+        self.cb = None  # open command buffer
+        self.enc = None  # open compute encoder
+        self.dispatches = 0  # in the open encoder
+        self.resident: set[int] = set()  # buffers already useResource'd on the open encoder
+        self.keep: list = []  # objects that must outlive the open command buffer
+        self.inflight: list[tuple[object, list]] = []  # committed, not yet waited: (cb, keep)
+        self.last_pso = None
+
+    @property
+    def busy(self) -> bool:
+        return self.cb is not None or bool(self.inflight)
+
+    def encoder(self):
+        if self.enc is None:
+            self.cb = queue.commandBuffer()
+            self.enc = self.cb.computeCommandEncoder()  # serial dispatch type
+            self.dispatches = 0
+            self.resident = set()
+            self.keep = []
+            self.last_pso = None
+        return self.enc
+
+    def flush(self):
+        """Commit the open command buffer without waiting."""
+        if self.cb is None:
+            return
+        self.enc.endEncoding()
+        self.cb.commit()
+        self.inflight.append((self.cb, self.keep))
+        self.cb = self.enc = None
+        self.keep = []
+        self.resident = set()
+        self.dispatches = 0
+        # reap finished buffers so `keep` lists don't pile up on long runs
+        while self.inflight and self.inflight[0][0].status() == Metal.MTLCommandBufferStatusCompleted:
+            self.inflight.pop(0)
+
+    def wait(self):
+        self.flush()
+        errors = []
+        for cb, _ in self.inflight:
+            cb.waitUntilCompleted()
+            if cb.error() is not None:
+                errors.append(str(cb.error().localizedDescription()))
+        self.inflight.clear()
+        if errors:
+            raise RuntimeError("Metal command buffer failed: " + "; ".join(errors))
+
+
+_stream = _Stream()
+
+
+def synchronize() -> None:
+    """Commit pending launches and wait for all GPU work; raises on GPU errors."""
+    if _stream.busy:
+        _stream.wait()
+
+
+class _RawView:
+    __slots__ = ("__array_interface__",)
+
+    def __init__(self, iface):
+        self.__array_interface__ = iface
+
+
+def _np_view(arr: wp.array) -> np.ndarray:
+    """numpy view of a CPU-addressable array without the sync hook (callers decide when to sync).
+
+    Scalar-element arrays come back with the array's shape; vector/matrix elements add trailing dims."""
+    return np.asarray(_RawView(_orig_array_interface.fget(arr)))
+
+
+def launch(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
+    """Enqueue `kernel` over `dim` (int or tuple of up to 4 ints) on the Metal GPU. Asynchronous."""
+    args = (*inputs, *outputs) if outputs else tuple(inputs)
+    kargs = kernel.adj.args
+    if len(args) != len(kargs):
+        raise TypeError(f"kernel {kernel.key!r} takes {len(kargs)} arguments, got {len(args)}")
+
+    dim_raw, n, bounds = _bounds(dim)
+    if n == 0:
+        return
+
+    used: dict[int, object] = {}
+    plan = _plans.get((id(kernel), len(bounds.shape)))
+    if plan is None or plan.pso is not _pipeline(kernel):
+        # first launch: pack everything through Warp, then remember the layout
+        values = [("dim", bounds)]
+        for arg, v in zip(kargs, args):
+            values.append((arg.label, _patch(pack_arg(kernel, arg.type, arg.label, v, "cpu"), used)))
+        plan = _Plan(kernel, _pipeline(kernel), values)
+        _plans[(id(kernel), len(bounds.shape))] = plan
+        _pipelines_keepalive[id(kernel)] = kernel
+
+    raw = bytearray(plan.size)
+    off, size = plan.fields[0]
+    raw[off:off + size] = dim_raw
+    for (kind, info), arg, v, (off, size) in zip(plan.kinds, kargs, args, plan.fields[1:]):
+        if kind == "array" and type(v) is wp.array:
+            b = _pack_array(kernel, arg, info, v, used)
+        elif kind == "scalar" and type(v) in (float, int, bool):
+            try:
+                b = info.pack(v)
+            except struct.error:
+                b = bytes(pack_arg(kernel, arg.type, arg.label, v, "cpu"))
+        else:
+            b = bytes(_patch(pack_arg(kernel, arg.type, arg.label, v, "cpu"), used))
+        raw[off:off + size] = b
+
+    s = _stream
+    enc = s.encoder()
+    if s.dispatches:
+        # dispatches reach memory through gpuAddress, invisible to Metal's hazard tracking: order them explicitly
+        enc.memoryBarrierWithScope_(Metal.MTLBarrierScopeBuffers)
+    if s.last_pso is not plan.pso:
+        enc.setComputePipelineState_(plan.pso)
+        s.last_pso = plan.pso
+    if plan.size <= MAX_INLINE_PARAM_BYTES:
+        enc.setBytes_length_atIndex_(raw, plan.size, 0)
+    else:
+        pbuf = dev.newBufferWithBytes_length_options_(bytes(raw), plan.size, Metal.MTLResourceStorageModeShared)
+        enc.setBuffer_offset_atIndex_(pbuf, 0, 0)
+        s.keep.append(pbuf)
+    for key, buf in used.items():
+        if key not in s.resident:
+            enc.useResource_usage_(buf, _RW)
+            s.resident.add(key)
+            s.keep.append(buf)
+    tg = block_dim if block_dim <= plan.max_tg else plan.max_tg
+    if tg > n:
+        tg = n
+    enc.dispatchThreads_threadsPerThreadgroup_((n, 1, 1), (max(1, tg), 1, 1))
+    s.dispatches += 1
+    if s.dispatches >= AUTO_FLUSH_DISPATCHES:
+        s.flush()
+
+
+_RW = Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite
+_pipelines_keepalive: dict[int, object] = {}  # plan keys use id(kernel): keep kernels alive so ids aren't reused
+
+
+# ---------------------------------------------------------------- GPU fills (async, stream-ordered)
+_FILL_SRC = """
+#include <metal_stdlib>
+kernel void wm_fill(device uint* dst [[buffer(0)]], constant uint* pattern [[buffer(1)]],
+                    constant uint2& nk [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < nk.x) dst[i] = pattern[i % nk.y];
+}
+"""
+_fill_pso = None
+
+
+def _fill_pipeline():
+    global _fill_pso
+    if _fill_pso is None:
+        lib, err = dev.newLibraryWithSource_options_error_(_FILL_SRC, Metal.MTLCompileOptions.new(), None)
+        if lib is None:
+            raise RuntimeError(str(err.localizedDescription()))
+        _fill_pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_("wm_fill"), None)
+    return _fill_pso
+
+
+def _gpu_fill(arr: wp.array, pattern: bytes) -> bool:
+    """Enqueue a fill of contiguous Metal array `arr` with the repeating byte `pattern`. False if not possible."""
+    if arr.ptr is None or not arr.is_contiguous or arr.size == 0:
+        return arr.size == 0 and arr.ptr is not None
+    nbytes = arr.size * type_size_in_bytes(arr.dtype)
+    hit = _lookup(arr.ptr)
+    if hit is None or nbytes % 4 or len(pattern) % 4 or (arr.ptr % 4) or len(pattern) > 4096:
+        return False
+    i = bisect.bisect_right(_bases, arr.ptr) - 1
+    offset = arr.ptr - _bases[i]
+    buf = hit[1]
+    n_words, k = nbytes // 4, len(pattern) // 4
+    pso = _fill_pipeline()
+    s = _stream
+    enc = s.encoder()
+    if s.dispatches:
+        enc.memoryBarrierWithScope_(Metal.MTLBarrierScopeBuffers)
     enc.setComputePipelineState_(pso)
-    enc.setBytes_length_atIndex_(raw, len(raw), 0)
-    for buf in used:
-        enc.useResource_usage_(buf, Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite)
-    n = bounds.size
-    enc.dispatchThreads_threadsPerThreadgroup_(Metal.MTLSizeMake(n, 1, 1), Metal.MTLSizeMake(min(block, n), 1, 1))
-    enc.endEncoding()
-    cb.commit()
-    cb.waitUntilCompleted()
-    if cb.error():
-        raise RuntimeError(str(cb.error()))
+    s.last_pso = pso
+    enc.setBuffer_offset_atIndex_(buf, offset, 0)
+    enc.setBytes_length_atIndex_(pattern, len(pattern), 1)
+    enc.setBytes_length_atIndex_(struct.pack("<II", n_words, k), 8, 2)
+    s.keep.append(buf)
+    tg = min(256, int(pso.maxTotalThreadsPerThreadgroup()), n_words)
+    enc.dispatchThreads_threadsPerThreadgroup_((n_words, 1, 1), (tg, 1, 1))
+    s.dispatches += 1
+    if s.dispatches >= AUTO_FLUSH_DISPATCHES:
+        s.flush()
+    return True
+
+
+def _value_bytes(value, dtype) -> bytes:
+    scalar = getattr(dtype, "_wp_scalar_type_", None) or type_to_warp(dtype)
+    one = np.zeros(1, dtype=wp.dtype_to_numpy(scalar))
+    length = getattr(dtype, "_length_", 1)
+    return np.broadcast_to(np.asarray(value, dtype=one.dtype).reshape(-1), (length,)).astype(one.dtype).tobytes()
+
+
+_orig_zero = wp.array.zero_
+_orig_fill = wp.array.fill_
+
+
+def _zero_(self):
+    """Metal arrays: zeroed on the GPU, ordered after earlier launches (async). Others: Warp's zero_."""
+    if is_metal_array(self) and _gpu_fill(self, b"\0\0\0\0"):
+        return
+    if _stream.busy and is_metal_array(self):
+        synchronize()
+    return _orig_zero(self)
+
+
+def _fill_(self, value):
+    """Metal arrays: filled on the GPU, ordered after earlier launches (async). Others: Warp's fill_."""
+    if is_metal_array(self):
+        try:
+            pattern = _value_bytes(value, self.dtype)
+        except Exception:
+            pattern = None
+        if pattern is not None and _gpu_fill(self, pattern):
+            return
+        synchronize()
+    return _orig_fill(self, value)
+
+
+_zero_.__wrapped__ = _orig_zero
+_fill_.__wrapped__ = _orig_fill
+wp.array.zero_ = _zero_
+wp.array.fill_ = _fill_
+
+
+# ---------------------------------------------------------------- sync-on-read hooks
+_orig_numpy = wp.array.numpy
+_orig_list = wp.array.list
+
+
+def _numpy(self, *args, **kwargs):
+    if _stream.busy:
+        synchronize()
+    return _orig_numpy(self, *args, **kwargs)
+
+
+def _list(self, *args, **kwargs):
+    if _stream.busy:
+        synchronize()
+    return _orig_list(self, *args, **kwargs)
+
+
+_numpy.__doc__ = _orig_numpy.__doc__
+_list.__doc__ = _orig_list.__doc__
+wp.array.numpy = _numpy
+wp.array.list = _list
+
+_orig_array_interface = wp.array.__dict__["__array_interface__"]
+
+
+def _array_interface(self):
+    if _stream.busy:
+        synchronize()
+    return _orig_array_interface.fget(self)
+
+
+wp.array.__array_interface__ = property(_array_interface)
+
+
+# ---------------------------------------------------------------- device="metal" integration
+_installed: dict[str, object] = {}
+
+
+def _is_metal(device) -> bool:
+    return isinstance(device, str) and device == "metal"
+
+
+def install() -> None:
+    """Opt in to device="metal" in wp.launch, wp.zeros, wp.empty, wp.full, wp.zeros_like,
+    wp.empty_like, wp.full_like, wp.clone and wp.from_numpy.
+
+    Other devices fall through to Warp unchanged; a CPU wp.launch first synchronizes the GPU so
+    CPU kernels never race Metal work on the same memory. wp.array(data, device="metal") is not
+    patched (wp.array is also the kernel annotation type): use warp_metal.from_numpy().
+    """
+    if _installed:
+        return
+    import warp
+
+    def patch(name, fn):
+        _installed[name] = getattr(warp, name)
+        setattr(warp, name, fn)
+
+    o = dict((n, getattr(warp, n)) for n in
+             ("launch", "zeros", "empty", "full", "zeros_like", "empty_like", "full_like", "clone", "from_numpy"))
+
+    def launch_(kernel, dim, inputs=(), outputs=(), *args, device=None, block_dim=None, **kwargs):
+        if _is_metal(device):
+            if args or kwargs.get("adjoint"):
+                raise NotImplementedError("warp_metal: adjoint launches are not supported")
+            return launch(kernel, dim, inputs, outputs, block_dim=block_dim or 256)
+        synchronize()
+        return o["launch"](kernel, dim, inputs, outputs, *args, device=device, block_dim=block_dim, **kwargs)
+
+    def zeros_(shape=0, dtype=float, device=None, *a, **k):
+        return zeros(shape, dtype) if _is_metal(device) else o["zeros"](shape, dtype, device, *a, **k)
+
+    def empty_(shape=0, dtype=float, device=None, *a, **k):
+        return empty(shape, dtype) if _is_metal(device) else o["empty"](shape, dtype, device, *a, **k)
+
+    def full_(shape=0, value=0, dtype=None, device=None, *a, **k):
+        if _is_metal(device):
+            return full(shape, value, dtype if dtype is not None else type(value) if not isinstance(value, int) else wp.int32)
+        return o["full"](shape, value, dtype, device, *a, **k)
+
+    def zeros_like_(src, device=None, *a, **k):
+        return zeros(src.shape, src.dtype) if _is_metal(device) else o["zeros_like"](src, device, *a, **k)
+
+    def empty_like_(src, device=None, *a, **k):
+        return empty(src.shape, src.dtype) if _is_metal(device) else o["empty_like"](src, device, *a, **k)
+
+    def full_like_(src, value, device=None, *a, **k):
+        return full(src.shape, value, src.dtype) if _is_metal(device) else o["full_like"](src, value, device, *a, **k)
+
+    def clone_(src, device=None, *a, **k):
+        return clone(src) if _is_metal(device) else o["clone"](src, device, *a, **k)
+
+    def from_numpy_(arr, dtype=None, shape=None, device=None, *a, **k):
+        if _is_metal(device):
+            return from_numpy(np.asarray(arr) if shape is None else np.asarray(arr).reshape(shape), dtype)
+        return o["from_numpy"](arr, dtype, shape, device, *a, **k)
+
+    for name, fn in (("launch", launch_), ("zeros", zeros_), ("empty", empty_), ("full", full_),
+                     ("zeros_like", zeros_like_), ("empty_like", empty_like_), ("full_like", full_like_),
+                     ("clone", clone_), ("from_numpy", from_numpy_)):
+        fn.__wrapped__ = o[name]
+        patch(name, fn)
+
+
+def uninstall() -> None:
+    import warp
+
+    for name, fn in _installed.items():
+        setattr(warp, name, fn)
+    _installed.clear()
+
+
+def _live_allocations() -> int:
+    """Number of live Metal allocations (for leak tests)."""
+    return len(_allocs)

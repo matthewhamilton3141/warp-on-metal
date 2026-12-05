@@ -1,5 +1,29 @@
 """Run NVIDIA Warp kernels on the Apple GPU via Metal."""
 
-from .runtime import empty, from_numpy, launch, synchronize, zeros
+from .runtime import (
+    clone,
+    copy,
+    empty,
+    from_numpy,
+    full,
+    install,
+    is_metal_array,
+    launch,
+    synchronize,
+    uninstall,
+    zeros,
+)
 
-__all__ = ["empty", "zeros", "from_numpy", "launch", "synchronize"]
+__all__ = [
+    "empty",
+    "zeros",
+    "full",
+    "from_numpy",
+    "clone",
+    "copy",
+    "is_metal_array",
+    "launch",
+    "synchronize",
+    "install",
+    "uninstall",
+]

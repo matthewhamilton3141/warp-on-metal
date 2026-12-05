@@ -11,7 +11,9 @@ import collections, pathlib, re, sys
 import warp
 
 NATIVE = pathlib.Path(warp.__file__).parent / "native"
-CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "array.h", "range.h"]
+# headers whose pointers/casts refer to thread-local values (only their atomics touch device memory)
+MATH_HEADERS = ("vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "svd.h")
+CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "range.h", "rand.h", "noise.h", "svd.h"]
 seen = set()
 
 REF = re.compile(r"(?<!device)(?<=[\w>\]])&(?=[\s)>,])")       # T& x  -> T thread& x
@@ -24,9 +26,21 @@ def qualify(line: str, name: str = "") -> str:
     if name in ("vec.h", "mat.h", "quat.h", "spatial.h"):
         code = re.sub(r"\bhalf\b(?!\s*>)", "half_", code)  # local variable named half; `half` is a Metal type
     if name == "array.h":
+        # Metal has no inheritance: recurse through a member typedef instead of a base class
+        code = code.replace(
+            "struct make_index_sequence_impl : make_index_sequence_impl<N - 1, N - 1, Is...> { };",
+            "struct make_index_sequence_impl { using type = typename make_index_sequence_impl<N - 1, N - 1, Is...>::type; };")
+        code = code.replace("const slice_t (&slices)", "const slice_t thread (&slices)")  # reference-to-array param
         code = ELEMENT_REF.sub(r"\1 device&", code)
     code = REF.sub(" thread&", code)
-    code = PTR.sub(" device*", code)
+    code = re.sub(r"(?<=[\w>])(&&?)\.\.\.", r" thread\1...", code)  # parameter packs: T&... / T&&...
+    code = PTR.sub(" __WPM_AS__*" if name in MATH_HEADERS else " device*", code)
+    # wp::str holds string literals, which Metal places in the constant address space
+    code = code.replace("typedef const char device* str;", "typedef const constant char* str;")
+    if name == "svd.h":
+        # svd.h spells references/pointers `Type &x` / `Type * x` (other ` * ` are multiplications)
+        code = re.sub(r"\bType &(?=\w)", "Type thread& ", code)
+        code = re.sub(r"\bType \* (?=\w)", "Type thread* ", code)
     code = re.sub(r"^static constexpr ", "constant constexpr ", code)
     code = re.sub(r"^(\s+)static constexpr (?!constant)(?=[\w:<>, ]+ \w+\s*=)", r"\1static constexpr constant ", code)
     code = re.sub(r"^(const|constexpr) (?=[\w:]+ \w+\s*=)", r"constant \1 ", code)
@@ -38,7 +52,13 @@ def qualify(line: str, name: str = "") -> str:
     code = re.sub(r"^static const (?=\w+ \w+ =)", "constant ", code)
     return code + sep + comment
 
-DROP = re.compile(r"\bdouble\b|float64|\bhalf\b|float16|bfloat16|__device__|asm\s*\(|__nv_|__half|llabs|\.\.\.|index_sequence|fixedarray_t|print\(u?long \w+(, u?long \w+)?\)")
+# Dropped wherever they appear in code (comments are stripped first): types and constructs Metal lacks.
+# goto: Metal forbids it; in the headers it only appears in hand-written adjoints (backward pass is off).
+DROP = re.compile(r"\bgoto\b|\bhalf\b|float16|bfloat16|__device__|asm\s*\(|__nv_|__half|llabs|fixedarray_t|print\(u?long \w+(, u?long \w+)?\)")
+# fp64: Apple GPUs have none. A declaration whose *signature* uses it is dropped (its float overload
+# remains); fp64 *locals* inside a body (e.g. the 4x4 inverse's accumulators) are rewritten to float.
+FP64 = re.compile(r"\bdouble\b|\bfloat64\b|\b(?:vec[234]|mat(?:22|33|44)|quat|transform|spatial_vector|spatial_matrix)d\b")
+COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 
 def chunks(text: str):
     """Split C++ into top-level declarations by brace depth (good enough for Warp's style)."""
@@ -58,15 +78,42 @@ def chunks(text: str):
             yield "\n".join(buf); buf, depth = [], 0
     if buf: yield "\n".join(buf)
 
+# Math headers (vec/mat/quat/...) take pointers both to locals (thread) and to array elements (device,
+# e.g. indexref(&arr[i], j), atomics). Metal can't template over address spaces, so a function whose
+# *parameters* include a pointer is emitted twice, once per space, and overload resolution picks. Pointers
+# that only appear in return types, locals or casts refer to thread values.
+PTR_PARAM = re.compile(r"[\w>\]]\s*__WPM_AS__\*\s*\w+\s*[,)=]")
+TYPE_DECL = re.compile(r"\b(struct|class|union)\s+\w+\s*(:|\{|$)|^\s*(using|typedef)\b", re.M)
+
+
+def resolve_address_spaces(chunk: str, code: str) -> str:
+    sig = code.split("{", 1)[0]
+    if PTR_PARAM.search(sig) and not TYPE_DECL.search(sig):
+        return chunk.replace("__WPM_AS__", "thread") + "\n" + chunk.replace("__WPM_AS__", "device")
+    return chunk.replace("__WPM_AS__", "thread")
+
+
 def filter_chunks(text: str, stats) -> str:
     out = []
     for c in chunks(text):
         if c.lstrip().startswith("#") or re.match(r"\s*(namespace\s+\w+\s*\{|\}\s*//)", c):
             out.append(c); continue
-        if DROP.search(c):
-            stats["dropped"] += 1; continue
+        code = COMMENT.sub("", c)
+        m = DROP.search(code)
+        if not m and FP64.search(code.split("{", 1)[0]):
+            m = FP64.search(code.split("{", 1)[0])
+        if not m and FP64.search(code):
+            c = re.sub(r"\bdouble\b", "float", c)
+            c = re.sub(r"\bfloat64\b", "float32", c)
+        if not m and "__WPM_AS__" in c:
+            c = resolve_address_spaces(c, code)
+        if m:
+            stats["dropped"] += 1
+            sig = next((l.strip() for l in c.splitlines() if l.strip() and not l.strip().startswith("//")), "")
+            DROPPED.append((m.group(0), sig[:160]))
+            continue
         out.append(c)
-    return "\n".join(out)
+    return "\n".join(out).replace("__WPM_AS__", "thread")  # e.g. inside macros
 
 def inline(name: str) -> str:
     if name in seen:
@@ -87,6 +134,7 @@ def inline(name: str) -> str:
     return "\n".join(out)
 
 STATS = collections.Counter()
+DROPPED: list[tuple[str, str]] = []  # (matched pattern, first line of the dropped declaration)
 
 LIBM = "sqrt cbrt exp exp2 log log2 log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh floor ceil round rint trunc fmod fmin fmax copysign".split()
 LIBM_MAP = {f: "metal::" + f for f in LIBM}
@@ -124,11 +172,27 @@ PRELUDE = """#include <metal_stdlib>
 #define __builtin_popcount(x) metal::popcount(x)
 #define __builtin_popcountll(x) metal::popcount(x)
 #define fmaf metal::fma
+#define fabs(x) metal::abs(x)
 inline float mtl_cbrt(float x) { return metal::sign(x) * metal::pow(metal::abs(x), 1.0f / 3.0f); }
 #define memcpy __builtin_memcpy
 """
 
 CORE.remove("crt.h")
+
+
+# Metal member functions carry the address space of `this`. Warp's mutable accessors are written for
+# thread objects; kernels also call them on array elements in place (device), e.g.
+# `wp::index(arr, i).component_ref(k)`. Give each one a device twin.
+DEVICE_TWIN = re.compile(r"(?P<indent>[ \t]+)(?P<head>(?:inline )?CUDA_CALLABLE (?:inline )?Type) thread& "
+                         r"(?P<name>component_ref|element_ref|operator\[\])\((?P<args>int \w+(?:, int \w+)*)\)\n"
+                         r"(?P<body>(?P=indent)\{.*?\n(?P=indent)\})", re.S)
+
+
+def add_device_twins(text: str) -> str:
+    def twin(m):
+        body = m.group("body")
+        return (m.group(0) + "\n" + m.group("indent") + f"{m.group('head')} device& {m.group('name')}({m.group('args')}) device\n" + body)
+    return DEVICE_TWIN.sub(twin, text)
 
 
 _HEADER = None
@@ -138,8 +202,8 @@ def build_header() -> str:
     """Warp's native headers, converted to MSL (no kernels). Cached per process."""
     global _HEADER
     if _HEADER is None:
-        seen.clear(); STATS.clear()
-        _HEADER = PRELUDE + filter_chunks(inline("builtin.h"), STATS)
+        seen.clear(); STATS.clear(); DROPPED.clear()
+        _HEADER = PRELUDE + add_device_twins(filter_chunks(inline("builtin.h"), STATS))
     return _HEADER
 
 
