@@ -206,7 +206,9 @@ def _pipeline(kernel, block_dim=256) -> _Pipe:
     if tiled:
         limit = int(dev.maxThreadgroupMemoryLength())
         try:
-            arena = tiles.arena_bytes(block_dim, kernel.adj.get_total_required_shared(), limit)
+            generated = msl.split(tiles.build_tile_header(), 1)[-1]  # the module's own code, headers excluded
+            arena = tiles.arena_bytes(block_dim, kernel.adj.get_total_required_shared(), limit,
+                                      scratch=tiles.scratch_bytes(generated, block_dim))
         except RuntimeError as e:
             raise RuntimeError(f"kernel {kernel.key!r}: {e}. Use smaller tiles or a smaller block_dim.") from None
         if block_dim > int(pso.maxTotalThreadsPerThreadgroup()):

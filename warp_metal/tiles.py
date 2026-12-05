@@ -3,8 +3,9 @@
 Contract:
     build_tile_header() -> str   MSL for Warp's tile programming model. Appended after
                                  headers.build_header() only for modules that use tiles.
-    arena_bytes(block_dim, shared_bytes) -> int
+    arena_bytes(block_dim, shared_bytes, limit=None, scratch=None) -> int
                                  threadgroup memory length the host sets for a tile launch
+    scratch_bytes(msl, block_dim) -> int  run-time scratch the generated kernels may allocate
 
 How Warp's CPU tile path maps onto Metal
 ----------------------------------------
@@ -120,6 +121,9 @@ public:
 """
 
 
+WPM_SIMD_MATMUL_MARKER = "// @@WPM_SIMD_MATMUL@@"
+
+
 def _replace_class(text: str, name: str, replacement: str) -> str:
     """Replace `class <name> { ... };` (brace matched) with `replacement`."""
     m = re.search(rf"^class {name} \{{", text, re.M)
@@ -145,6 +149,11 @@ def _source(name: str) -> str:
         # CPU-only declarations: a reserved-register / static storage pointer and a float4 stand-in
         # (MSL has a builtin float4 with the same layout and members)
         text = re.sub(r"struct alignas\(16\) float4 \{[^}]*\};", "", text)
+    if name == "tile_matmul.h":
+        # Warp's cooperative scalar GEMM becomes the fallback of SIMD_MATMUL's dispatcher, which is
+        # inserted right after the partitioned_gemm namespace (before tile_matmul* use it).
+        text = text.replace("inline CUDA_CALLABLE void scalar_matmul(", "inline CUDA_CALLABLE void scalar_matmul_portable(", 1)
+        text = text.replace("}  // namespace partitioned_gemm", "}  // namespace partitioned_gemm\n" + WPM_SIMD_MATMUL_MARKER, 1)
     return text
 
 
@@ -249,13 +258,101 @@ def _inline(name: str, seen: set) -> str:
     return "\n".join(out)
 
 
-# Warp's CPU tile path also allocates *temporary* block scratch from the arena at run time (reductions,
-# scans, extract, tile_from_thread: up to block_dim x (sizeof(T) + 1) bytes), which Warp's static
-# shared-memory accounting does not include because CUDA does those with warp shuffles. Reserve per-lane
-# headroom for elements up to a mat44 of float (64 bytes) plus a flag byte.
-SCRATCH_PER_LANE = 64 + 1 + 3
-SCRATCH_FIXED = 256
+# tile_matmul fast path. Every Warp matmul (forward and backward) funnels through
+# partitioned_gemm::scalar_matmul<Accumulate, LayoutA, LayoutB, LayoutC>(A, B, C, alpha, beta) on shared
+# tiles with compile-time shapes/strides. _source() renames Warp's version to scalar_matmul_portable; this
+# dispatcher sends float tiles whose dims are multiples of 8 (row- or column-major) to simdgroup_matrix 8x8
+# multiply-accumulate (Apple GPU matrix hardware, M1-M4), and everything else to Warp's portable code.
+# Each simdgroup owns a 2x2 grid of 8x8 output blocks (or 1x1 at the edges) to reuse operand loads.
+SIMD_MATMUL = r"""
+namespace wp {
+namespace partitioned_gemm {
+template <typename Layout> constexpr int wpm_mm_kind()
+{
+    // 1: row-major (unit column stride), 2: column-major (unit row stride), 0: other (broadcast/strided views)
+    return Layout::Stride::dim(1) == 1 && Layout::Stride::dim(0) >= Layout::Shape::dim(1) ? 1
+        : Layout::Stride::dim(0) == 1 && Layout::Stride::dim(1) >= Layout::Shape::dim(0) ? 2 : 0;
+}
+template <typename Layout> constexpr ulong wpm_mm_ld()
+{
+    return wpm_mm_kind<Layout>() == 1 ? ulong(Layout::Stride::dim(0)) : ulong(Layout::Stride::dim(1));
+}
+// load the 8x8 block at (row, col) of a row/column-major tile
+template <typename Layout>
+inline void wpm_mm_load(thread metal::simdgroup_float8x8& m, const threadgroup float* p, int row, int col)
+{
+    if (wpm_mm_kind<Layout>() == 1)
+        metal::simdgroup_load(m, p, wpm_mm_ld<Layout>(), ulong2(col, row), false);
+    else
+        metal::simdgroup_load(m, p, wpm_mm_ld<Layout>(), ulong2(row, col), true);
+}
+template <typename Layout>
+inline void wpm_mm_store(thread const metal::simdgroup_float8x8& m, threadgroup float* p, int row, int col)
+{
+    if (wpm_mm_kind<Layout>() == 1)
+        metal::simdgroup_store(m, p, wpm_mm_ld<Layout>(), ulong2(col, row), false);
+    else
+        metal::simdgroup_store(m, p, wpm_mm_ld<Layout>(), ulong2(row, col), true);
+}
 
+template <bool Accumulate, typename LayoutA, typename LayoutB, typename LayoutC>
+inline void wpm_simd_matmul(const threadgroup float* a, const threadgroup float* b, threadgroup float* c, bool read_c)
+{
+    constexpr int M = LayoutC::Shape::dim(0), N = LayoutC::Shape::dim(1), K = LayoutA::Shape::dim(1);
+    constexpr int BM = M / 8, BN = N / 8;
+    constexpr int GM = (BM + 1) / 2, GN = (BN + 1) / 2;  // 2x2 groups of blocks
+    const int sg = int(__metal_get_simdgroup_index_in_threadgroup(uint()));
+    const int nsg = WP_TILE_BLOCK_DIM / 32;
+    for (int g = sg; g < GM * GN; g += nsg) {
+        const int bi = (g / GN) * 2, bj = (g % GN) * 2;
+        const bool two_i = bi + 1 < BM, two_j = bj + 1 < BN;
+        metal::simdgroup_float8x8 acc[2][2];
+        for (int u = 0; u < 2; ++u)
+            for (int v = 0; v < 2; ++v) {
+                acc[u][v] = metal::simdgroup_float8x8(0.0f);
+                if (read_c && (u == 0 || two_i) && (v == 0 || two_j))
+                    wpm_mm_load<LayoutC>(acc[u][v], c, (bi + u) * 8, (bj + v) * 8);
+            }
+        for (int k = 0; k < K; k += 8) {
+            metal::simdgroup_float8x8 ma[2], mb[2];
+            wpm_mm_load<LayoutA>(ma[0], a, bi * 8, k);
+            if (two_i) wpm_mm_load<LayoutA>(ma[1], a, (bi + 1) * 8, k);
+            wpm_mm_load<LayoutB>(mb[0], b, k, bj * 8);
+            if (two_j) wpm_mm_load<LayoutB>(mb[1], b, k, (bj + 1) * 8);
+            metal::simdgroup_multiply_accumulate(acc[0][0], ma[0], mb[0], acc[0][0]);
+            if (two_j) metal::simdgroup_multiply_accumulate(acc[0][1], ma[0], mb[1], acc[0][1]);
+            if (two_i) metal::simdgroup_multiply_accumulate(acc[1][0], ma[1], mb[0], acc[1][0]);
+            if (two_i && two_j) metal::simdgroup_multiply_accumulate(acc[1][1], ma[1], mb[1], acc[1][1]);
+        }
+        for (int u = 0; u < 2; ++u)
+            for (int v = 0; v < 2; ++v)
+                if ((u == 0 || two_i) && (v == 0 || two_j))
+                    wpm_mm_store<LayoutC>(acc[u][v], c, (bi + u) * 8, (bj + v) * 8);
+    }
+}
+
+template <bool Accumulate, typename LayoutA, typename LayoutB, typename LayoutC,
+          typename StorageA, typename StorageB, typename StorageC, typename T>
+inline void scalar_matmul(thread const StorageA& A, thread const StorageB& B, thread StorageC& C, thread T& alpha, thread T& beta)
+{
+    constexpr bool floats = metal::is_same<decltype(A.ptr), threadgroup float*>::value
+        && metal::is_same<decltype(B.ptr), threadgroup float*>::value
+        && metal::is_same<decltype(C.ptr), threadgroup float*>::value && metal::is_same<T, float>::value;
+    constexpr bool shapes = LayoutC::Shape::dim(0) % 8 == 0 && LayoutC::Shape::dim(1) % 8 == 0
+        && LayoutA::Shape::dim(1) % 8 == 0;
+    constexpr bool layouts = wpm_mm_kind<LayoutA>() != 0 && wpm_mm_kind<LayoutB>() != 0 && wpm_mm_kind<LayoutC>() != 0;
+    if constexpr (floats && shapes && layouts && WP_TILE_BLOCK_DIM % 32 == 0) {
+        // simdgroup_multiply_accumulate computes C += A*B: alpha must be 1, beta 0 (ignore C) or 1
+        if (alpha == T(1) && (!Accumulate || beta == T(0) || beta == T(1))) {
+            wpm_simd_matmul<Accumulate, LayoutA, LayoutB, LayoutC>(A.ptr, B.ptr, C.ptr, Accumulate && beta != T(0));
+            return;
+        }
+    }
+    scalar_matmul_portable<Accumulate, LayoutA, LayoutB, LayoutC>(A, B, C, alpha, beta);
+}
+}  // namespace partitioned_gemm
+}  // namespace wp
+"""
 
 # wp::tile_sort for Metal. Warp's CPU sort runs on one lane (serial bitonic, or radix with malloc'd
 # scratch); this is a cooperative bitonic network over the shared tiles instead. It uses the variant in
@@ -307,11 +404,61 @@ template <typename TileK, typename TileV> inline void tile_sort(thread TileK& t,
 """
 
 
-def arena_bytes(block_dim: int, shared_bytes: int, limit: int | None = None) -> int:
-    """Threadgroup memory a tile launch needs: allocator slots + the kernel's tiles + temporary scratch.
-    Raises if the slots and tiles alone exceed `limit`; the scratch headroom is clipped to fit."""
+# Warp's CPU tile path also allocates *temporary* block scratch from the arena at run time (reductions,
+# scans, extract, tile_from_thread, FFT/solver staging: up to block_dim x (sizeof(T) + 1) bytes), which
+# Warp's static shared-memory accounting does not include because CUDA does those with warp shuffles.
+# The arena is threadgroup memory, so over-reserving costs occupancy (Apple GPUs cap it at 32 KB per
+# threadgroup): reserve scratch only for kernels that use such ops, sized by their largest tile element.
+SCRATCH_OPS = re.compile(r"\bwp::tile_(sum|max|min|argmax|argmin|reduce|scan|extract|from_thread|fft|ifft|cholesky|"
+                         r"lower_solve|upper_solve|lu|ldlt|dot|sort)\w*")  # incl. variants: tile_sum_axis, ...
+TILE_TYPE = re.compile(r"wp::tile_(?:register|shared)_t<\s*([^,<>]+(?:<[^<>]*>)?)\s*,")
+SCALAR_BYTES = {"float32": 4, "float": 4, "int32": 4, "uint32": 4, "int": 4, "bool": 1, "int8": 1, "uint8": 1,
+                "int16": 2, "uint16": 2, "int64": 8, "uint64": 8}
+SCRATCH_FIXED = 256
+
+
+def _element_bytes(t: str) -> int:
+    t = t.replace("wp::", "").strip()
+    m = re.match(r"vec_t<(\d+), (\w+)>", t)
+    if m:
+        return int(m.group(1)) * SCALAR_BYTES.get(m.group(2), 8)
+    m = re.match(r"mat_t<(\d+), (\d+), (\w+)>", t)
+    if m:
+        return int(m.group(1)) * int(m.group(2)) * SCALAR_BYTES.get(m.group(3), 8)
+    m = re.match(r"quat_t<(\w+)>", t)
+    if m:
+        return 4 * SCALAR_BYTES.get(m.group(1), 8)
+    m = re.match(r"transform_t<(\w+)>", t)
+    if m:
+        return 7 * SCALAR_BYTES.get(m.group(1), 8)
+    return SCALAR_BYTES.get(t, 256)  # unknown (structs): be generous
+
+
+TILE_SHAPE = re.compile(r"tile_shape_t<\s*([\d,\s]+)>")
+
+
+def scratch_bytes(msl_kernels: str, block_dim: int) -> int:
+    """Upper bound on the run-time scratch the generated kernels allocate (0 if they use no such op):
+    per-lane partials (value + index + flag, e.g. argmax) and one whole-tile staging buffer (axis
+    reductions, FFT and solver staging)."""
+    if not SCRATCH_OPS.search(msl_kernels):
+        return 0
+    elem = max([_element_bytes(t) for t in TILE_TYPE.findall(msl_kernels)] or [8])
+    tile_elems = 1
+    for dims in TILE_SHAPE.findall(msl_kernels):
+        n = 1
+        for d in dims.split(","):
+            n *= int(d)
+        tile_elems = max(tile_elems, n)
+    return block_dim * (elem + 4 + 1) + elem * tile_elems + SCRATCH_FIXED
+
+
+def arena_bytes(block_dim: int, shared_bytes: int, limit: int | None = None, scratch: int | None = None) -> int:
+    """Threadgroup memory a tile launch needs: allocator slots + the kernel's tiles + run-time scratch
+    (`scratch` bytes, see scratch_bytes(); None = assume block_dim mat44 partials). Raises if the slots
+    and tiles alone exceed `limit`; the scratch headroom is clipped to fit."""
     need = block_dim * ARENA_SLOT_BYTES + int(shared_bytes)
-    total = need + block_dim * SCRATCH_PER_LANE + SCRATCH_FIXED
+    total = need + (block_dim * 69 + SCRATCH_FIXED if scratch is None else scratch)
     if limit is not None:
         if need > limit:
             raise RuntimeError(f"tile kernel needs {need} bytes of threadgroup memory (block_dim={block_dim}); "
@@ -335,5 +482,8 @@ def build_tile_header() -> str:
         body = headers.filter_chunks(text, stats)
         DROPPED[:] = headers.DROPPED[before:]
         del headers.DROPPED[before:]
-        _TILE_HEADER = PRELUDE + _pointers_to_threadgroup(body) + TILE_SORT
+        body = _pointers_to_threadgroup(body)
+        # SIMD_MATMUL is already MSL: splice it in after the conversion passes
+        body = body.replace(WPM_SIMD_MATMUL_MARKER, "}  // namespace wp\n" + SIMD_MATMUL + "\nnamespace wp {\n", 1)
+        _TILE_HEADER = PRELUDE + body + TILE_SORT
     return _TILE_HEADER

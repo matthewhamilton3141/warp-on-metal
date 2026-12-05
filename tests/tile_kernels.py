@@ -108,3 +108,20 @@ def tile_from_threads(out: wp.array(dtype=float)):
     v = float(i * 100 + lane)
     t = wp.tile(v)
     wp.tile_store(out, t, offset=i * wp.block_dim())
+
+
+@wp.kernel
+def tile_matmul_variants(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C_t: wp.array2d(dtype=float),
+                         C_ab: wp.array2d(dtype=float), C_new: wp.array2d(dtype=float)):
+    # A is (TK x TM): A^T @ B exercises a column-major operand (transpose view)
+    a = wp.tile_load(A, shape=(TK, TM))
+    b = wp.tile_load(B, shape=(TK, TN))
+    c = wp.tile_zeros(shape=(TM, TN), dtype=float)
+    wp.tile_matmul(wp.tile_transpose(a), b, c)
+    wp.tile_store(C_t, c)
+    # alpha != 1, beta != 1: not expressible as C += A*B, takes Warp's portable GEMM
+    c2 = wp.tile_load(C_ab, shape=(TM, TN))
+    wp.tile_matmul(wp.tile_transpose(a), b, c2, alpha=2.0, beta=0.5)
+    wp.tile_store(C_ab, c2)
+    # out = tile_matmul(a, b) form
+    wp.tile_store(C_new, wp.tile_matmul(wp.tile_transpose(a), b))

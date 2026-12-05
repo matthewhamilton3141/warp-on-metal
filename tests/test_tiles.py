@@ -167,3 +167,30 @@ def test_tile_from_threads():
     wm.launch_tiled(tk.tile_from_threads, n, [m], block_dim=bd)
     wm.synchronize()
     np.testing.assert_array_equal(m.numpy(), np.array([i * 100 + l for i in range(n) for l in range(bd)], np.float32))
+
+
+@pytest.mark.parametrize("block_dim", [32, 64])
+def test_matmul_transpose_alpha_beta(block_dim):
+    A = rng.standard_normal((tk.TK, tk.TM)).astype(np.float32)
+    B = rng.standard_normal((tk.TK, tk.TN)).astype(np.float32)
+    C0 = rng.standard_normal((tk.TM, tk.TN)).astype(np.float32)
+    args = [cpu(A), cpu(B), wp.zeros((tk.TM, tk.TN), dtype=float, device="cpu"), cpu(C0),
+            wp.zeros((tk.TM, tk.TN), dtype=float, device="cpu")]
+    m = run_both(tk.tile_matmul_variants, 1, args, block_dim)
+    np.testing.assert_allclose(m[2].numpy(), A.T @ B, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(m[3].numpy(), 2.0 * (A.T @ B) + 0.5 * C0, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(m[4].numpy(), A.T @ B, rtol=1e-4, atol=1e-4)
+    for x, y in zip(m[2:], args[2:]):
+        np.testing.assert_allclose(x.numpy(), y.numpy(), rtol=1e-4, atol=1e-4)
+
+
+def test_install_routes_launch_tiled():
+    a = wm.from_numpy(rng.standard_normal(2 * tk.TILE).astype(np.float32), wp.float32)
+    out = wm.zeros(2 * tk.TILE, wp.float32)
+    wm.install()
+    try:
+        wp.launch_tiled(tk.tile_copy_scale, dim=2, inputs=[a, out], block_dim=64, device="metal")
+    finally:
+        wm.uninstall()
+    wm.synchronize()
+    np.testing.assert_allclose(out.numpy(), a.numpy() * 2 + 1, rtol=1e-6)
