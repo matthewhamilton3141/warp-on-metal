@@ -56,7 +56,7 @@ try:  # Apple's own GPU GEMM, for reference (pip install pyobjc-framework-MetalP
     _mm = MPS.MPSMatrixMultiplication.alloc().initWithDevice_transposeLeft_transposeRight_resultRows_resultColumns_interiorColumns_alpha_beta_(
         _dev, False, False, N, N, N, 1.0, 0.0)
     _cb = [_q.commandBuffer()]
-    def _mps():  # queue, like the warp-metal launches; _mps_sync waits once per batch
+    def _mps():  # queue, like the warp_metal launches; _mps_sync waits once per batch
         _mm.encodeToCommandBuffer_leftMatrix_rightMatrix_resultMatrix_(_cb[0], *_mats)
     def _mps_sync():
         _cb[0].commit(); _cb[0].waitUntilCompleted(); _cb[0] = _q.commandBuffer()

@@ -3,9 +3,9 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "warp-metal"
+name = "warp-on-metal"
 version = "0.1.0"
-description = "Run NVIDIA Warp kernels on the Apple GPU through Metal"
+description = "Run NVIDIA Warp kernels on Apple Silicon GPUs through Metal (unofficial; not affiliated with NVIDIA)"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

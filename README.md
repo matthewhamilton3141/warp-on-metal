@@ -1,8 +1,8 @@
-# warp-metal
+# warp-on-metal
 
-Run NVIDIA Warp kernels on the Apple GPU through Metal. Warp itself is CPU-only on macOS.
+Run NVIDIA Warp kernels on Apple Silicon GPUs through Metal. Unofficial; not affiliated with NVIDIA. Warp itself is CPU-only on macOS.
 
-The approach: let Warp generate its CUDA C++ as usual, convert that and Warp's native headers to Metal Shading Language, and launch the result on zero-copy `MTLBuffer`s. Kernels are written exactly as for CUDA, and every feature is tested against Warp's own CPU backend.
+The import name is `warp_metal`. The approach: let Warp generate its CUDA C++ as usual, convert that and Warp's native headers to Metal Shading Language, and launch the result on zero-copy `MTLBuffer`s. Kernels are written exactly as for CUDA, and every feature is tested against Warp's own CPU backend.
 
 ```python
 import warp as wp, warp_metal as wm
@@ -41,8 +41,8 @@ wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.Ha
 | Path | GFLOP/s |
 |---|---:|
 | Apple MPS (GPU, reference) | 3,215 |
-| **warp-metal `tile_matmul`, 64×64×256 tiles** | **3,032** |
-| warp-metal `tile_matmul`, 64×64×16 tiles | 2,932 |
+| **warp-on-metal `tile_matmul`, 64×64×256 tiles** | **3,032** |
+| warp-on-metal `tile_matmul`, 64×64×16 tiles | 2,932 |
 | Accelerate (CPU, numpy) | 1,885 |
 | Warp CPU `tile_matmul` | 42 |
 
