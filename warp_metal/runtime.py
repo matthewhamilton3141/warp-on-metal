@@ -398,6 +398,9 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256) -> None:
     kargs = kernel.adj.args
     if len(args) != len(kargs):
         raise TypeError(f"kernel {kernel.key!r} takes {len(kargs)} arguments, got {len(args)}")
+    if kernel.is_generic:  # typing.Any / generic params: pick the concrete overload like wp.launch does
+        kernel = kernel._add_normalized_overload(kernel.infer_argument_types(list(args)))
+        kargs = kernel.adj.args
 
     dim_raw, n, bounds = _bounds(dim)
     if n == 0:

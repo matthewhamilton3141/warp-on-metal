@@ -15,13 +15,19 @@ from __future__ import annotations
 import re
 import warnings
 
-from warp._src.context import ModuleBuilder
+from warp._src.context import ModuleBuilder, ModuleHasher
 
 def cuda_source(kernel) -> str:
+    """CUDA C++ for just this kernel and the functions/structs it reaches, not its whole module.
+
+    Big modules (Newton's solvers) mix kernels that need features Metal lacks with ones that don't;
+    building one kernel at a time keeps an unsupported sibling from breaking the rest, and keeps
+    each MSL compile small."""
     mod = kernel.module
     opts = dict(mod.options)
     opts["enable_backward"] = False
-    return ModuleBuilder(mod, opts, target="cuda").codegen("cuda")
+    hasher = ModuleHasher([kernel], opts)
+    return ModuleBuilder(mod, opts, hasher, target="cuda").codegen("cuda")
 
 
 KERNEL_RE = re.compile(r'extern "C" __global__ void (\w+_cuda_kernel_forward)\(\s*(.*?)\)\s*\{', re.S)
