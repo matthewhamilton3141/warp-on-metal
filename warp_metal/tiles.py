@@ -96,8 +96,9 @@ inline float atomic_max(float threadgroup* p, float v) { return wpm_tg_float_rmw
 SHARED_STORAGE = r"""
 class tile_shared_storage_t {
 private:
-    static inline threadgroup unsigned int* get_smem_base() { return (threadgroup unsigned int*)wpm_arena(); }
-    static inline threadgroup char* get_dynamic_smem_base() { return wpm_arena() + WP_TILE_BLOCK_DIM * sizeof(unsigned int); }
+    // (bare pointers here: the address-space pass makes them threadgroup)
+    static inline unsigned int* get_smem_base() { return (unsigned int*)wpm_arena(); }
+    static inline char* get_dynamic_smem_base() { return wpm_arena() + WP_TILE_BLOCK_DIM * sizeof(unsigned int); }
 
 public:
     template <typename P> static inline void bind(P) {}
@@ -105,9 +106,9 @@ public:
     inline ~tile_shared_storage_t() {}
     static inline void init() { get_smem_base()[WP_TILE_THREAD_IDX] = 0; }
     static inline void check() {}
-    static inline threadgroup void* alloc(int num_bytes)
+    static inline void* alloc(int num_bytes)
     {
-        threadgroup unsigned int* smem_base = get_smem_base();
+        unsigned int* smem_base = get_smem_base();
         const int lane = WP_TILE_THREAD_IDX;
         const unsigned int offset = smem_base[lane];
         smem_base[lane] = offset + (num_bytes >= 0 ? tile_align(num_bytes) : -tile_align(-num_bytes));
@@ -216,9 +217,12 @@ def _pointers_to_threadgroup(chunk: str) -> str:
         out.append(line)
     text = "\n".join(out)
     text = _add_device_twins(text)
-    # tile_shared_t::Storage hands out references to arena elements
+    # tile_shared_t::Storage and wp_block_shared<T> hand out references to arena elements
     text = re.sub(r"(struct Storage \{.*?\n    \};)",
                   lambda m: m.group(1).replace("T thread& operator()", "T threadgroup& operator()"), text, flags=re.S)
+    text = re.sub(r"(struct wp_block_shared \{.*?\n\};)",
+                  lambda m: m.group(1).replace("T thread& operator*()", "T threadgroup& operator*()"), text, flags=re.S)
+    text = re.sub(r"\b(\w+) thread& (\w+) = \*(\w+_holder);", r"\1 threadgroup& \2 = *\3;", text)
     return text
 
 

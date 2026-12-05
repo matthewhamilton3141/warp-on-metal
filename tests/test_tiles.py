@@ -10,6 +10,16 @@ from warp_metal import runtime
 rng = np.random.default_rng(7)
 
 
+@pytest.fixture(autouse=True)
+def cpu_blocks():
+    """Reference CPU launches run tiles as real cooperative blocks (Warp otherwise uses block_dim=1 on
+    CPU), so CPU and Metal execute the same block semantics."""
+    old = wp.config.enable_cpu_blocks
+    wp.config.enable_cpu_blocks = True
+    yield
+    wp.config.enable_cpu_blocks = old
+
+
 def run_both(kernel, dim, cpu_args, block_dim):
     """Launch tiled on CPU and Metal; Metal args are clones of the CPU ones. Returns Metal arrays."""
     mtl_args = [wm.clone(a) if isinstance(a, wp.array) else a for a in cpu_args]
