@@ -1,0 +1,279 @@
+"""Warp's tile headers (tile.h, tile_reduce.h, ...) converted to MSL.
+
+Contract:
+    build_tile_header() -> str   MSL for Warp's tile programming model. Appended after
+                                 headers.build_header() only for modules that use tiles.
+    arena_bytes(block_dim, shared_bytes) -> int
+                                 threadgroup memory length the host sets for a tile launch
+
+How Warp's CPU tile path maps onto Metal
+----------------------------------------
+Warp runs tile kernels on the CPU as cooperative blocks of "lanes" (fibers) and reaches the block
+runtime through four hooks: wp_cpu_get_thread_idx / get_active_count / get_first_active_lane /
+tile_sync. Its CUDA path instead relies on `__shared__` statics inside helper functions, which Metal
+forbids ("threadgroup variables cannot be declared in a non-qualified function"). So we take the CPU
+branches and implement the hooks with Metal builtins:
+
+    lane index    __metal_get_simdgroup_index_in_threadgroup * simd width + __metal_get_thread_index_in_simdgroup
+                  (callable from any function, unlike the [[thread_index_in_threadgroup]] attribute;
+                  verified equal to it for 1D threadgroups of 32..1024)
+    tile_sync     threadgroup_barrier(mem_threadgroup | mem_device)
+    active lanes  the whole threadgroup (launch_tiled always dispatches full blocks)
+
+Shared memory: kernels get a `threadgroup char* [[threadgroup(0)]]` argument sized by the host
+(block_dim slots of 4 bytes + the kernel's required shared bytes). Metal places that allocation at
+threadgroup address 0, so helpers reach it from `(threadgroup char*)nullptr` without the pointer being
+threaded through every call. The kernel must reference its argument once (an anchor store that never
+executes) or the compiler drops the allocation. tests/test_tiles.py::test_arena_at_threadgroup_zero
+guards this undocumented placement.
+
+Address spaces: pointers in the tile headers point into that arena (threadgroup) unless they come from
+an array (`.data.data`, global tiles: device). References default to thread, as in the math headers.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+
+from . import headers
+
+NATIVE = headers.NATIVE
+# tuple.h: multi-dim tile offsets are wp::tuple_t (not in the core header set yet)
+TILE_FILES = ["tuple.h", "tile.h", "tile_reduce.h", "tile_scan.h", "tile_matmul.h"]
+ARENA_SLOT_BYTES = 4
+
+PRELUDE = r"""
+// ---- warp_metal: block runtime hooks for Warp's CPU tile path (see warp_metal/tiles.py) ----
+inline int wp_cpu_get_thread_idx() {
+    return int(__metal_get_simdgroup_index_in_threadgroup(uint()) * __metal_get_simdgroup_size(ushort())
+               + __metal_get_thread_index_in_simdgroup(uint()));
+}
+inline int wp_cpu_get_active_count() { return WP_TILE_BLOCK_DIM; }
+inline int wp_cpu_get_first_active_lane() { return 0; }
+inline void wp_cpu_tile_sync() { metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup | metal::mem_flags::mem_device); }
+inline threadgroup char* wpm_arena() { return (threadgroup char*)nullptr; }
+
+// Warp's atomics on shared tiles (threadgroup memory). Metal has threadgroup int/uint atomics; float
+// add/min/max are compare-and-swap loops on the bits (no threadgroup atomic<float> add on this compiler).
+namespace wp {
+#define WPM_TG(T, p) ((threadgroup metal::atomic<T>*)(p))
+#define WPM_R metal::memory_order_relaxed
+inline int   atomic_add(int threadgroup* p, int v)   { return metal::atomic_fetch_add_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_add(uint threadgroup* p, uint v) { return metal::atomic_fetch_add_explicit(WPM_TG(uint, p), v, WPM_R); }
+inline int   atomic_sub(int threadgroup* p, int v)   { return metal::atomic_fetch_sub_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_sub(uint threadgroup* p, uint v) { return metal::atomic_fetch_sub_explicit(WPM_TG(uint, p), v, WPM_R); }
+inline int   atomic_min(int threadgroup* p, int v)   { return metal::atomic_fetch_min_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_min(uint threadgroup* p, uint v) { return metal::atomic_fetch_min_explicit(WPM_TG(uint, p), v, WPM_R); }
+inline int   atomic_max(int threadgroup* p, int v)   { return metal::atomic_fetch_max_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_max(uint threadgroup* p, uint v) { return metal::atomic_fetch_max_explicit(WPM_TG(uint, p), v, WPM_R); }
+inline int   atomic_and(int threadgroup* p, int v)   { return metal::atomic_fetch_and_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_and(uint threadgroup* p, uint v) { return metal::atomic_fetch_and_explicit(WPM_TG(uint, p), v, WPM_R); }
+inline int   atomic_or(int threadgroup* p, int v)    { return metal::atomic_fetch_or_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_or(uint threadgroup* p, uint v)  { return metal::atomic_fetch_or_explicit(WPM_TG(uint, p), v, WPM_R); }
+inline int   atomic_xor(int threadgroup* p, int v)   { return metal::atomic_fetch_xor_explicit(WPM_TG(int, p), v, WPM_R); }
+inline uint  atomic_xor(uint threadgroup* p, uint v) { return metal::atomic_fetch_xor_explicit(WPM_TG(uint, p), v, WPM_R); }
+template <typename F> inline float wpm_tg_float_rmw(float threadgroup* p, F f) {
+    threadgroup metal::atomic<uint>* a = WPM_TG(uint, p);
+    uint old = metal::atomic_load_explicit(a, WPM_R);
+    while (!metal::atomic_compare_exchange_weak_explicit(a, &old, as_type<uint>(f(as_type<float>(old))), WPM_R, WPM_R)) {}
+    return as_type<float>(old);
+}
+inline float atomic_add(float threadgroup* p, float v) { return wpm_tg_float_rmw(p, [&](float x) { return x + v; }); }
+inline float atomic_sub(float threadgroup* p, float v) { return wpm_tg_float_rmw(p, [&](float x) { return x - v; }); }
+inline float atomic_min(float threadgroup* p, float v) { return wpm_tg_float_rmw(p, [&](float x) { return metal::min(x, v); }); }
+inline float atomic_max(float threadgroup* p, float v) { return wpm_tg_float_rmw(p, [&](float x) { return metal::max(x, v); }); }
+#undef WPM_TG
+#undef WPM_R
+}  // namespace wp
+#define WP_TILE_LANE_MASK_POPC(mask) metal::popcount(mask)
+#define WP_TILE_LANE_MASK_FFS(mask) ((mask) ? metal::ctz(mask) + 1 : 0)
+"""
+
+# Warp's tile_shared_storage_t, re-implemented over the threadgroup arena. Same public API
+# (bind/init/check/alloc, RAII ctor/dtor) and the same layout as Warp's external-storage mode:
+# [WP_TILE_BLOCK_DIM x uint offset slots | dynamic area].
+SHARED_STORAGE = r"""
+class tile_shared_storage_t {
+private:
+    static inline threadgroup unsigned int* get_smem_base() { return (threadgroup unsigned int*)wpm_arena(); }
+    static inline threadgroup char* get_dynamic_smem_base() { return wpm_arena() + WP_TILE_BLOCK_DIM * sizeof(unsigned int); }
+
+public:
+    template <typename P> static inline void bind(P) {}
+    inline tile_shared_storage_t() { init(); }
+    inline ~tile_shared_storage_t() {}
+    static inline void init() { get_smem_base()[WP_TILE_THREAD_IDX] = 0; }
+    static inline void check() {}
+    static inline threadgroup void* alloc(int num_bytes)
+    {
+        threadgroup unsigned int* smem_base = get_smem_base();
+        const int lane = WP_TILE_THREAD_IDX;
+        const unsigned int offset = smem_base[lane];
+        smem_base[lane] = offset + (num_bytes >= 0 ? tile_align(num_bytes) : -tile_align(-num_bytes));
+        return get_dynamic_smem_base() + offset;
+    }
+};
+"""
+
+
+def _replace_class(text: str, name: str, replacement: str) -> str:
+    """Replace `class <name> { ... };` (brace matched) with `replacement`."""
+    m = re.search(rf"^class {name} \{{", text, re.M)
+    if not m:
+        raise ValueError(f"class {name} not found")
+    depth, i = 0, m.start()
+    while True:
+        c = text[i]
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                end = text.index(";", i) + 1
+                return text[: m.start()] + replacement + text[end:]
+        i += 1
+
+
+def _source(name: str) -> str:
+    text = (NATIVE / name).read_text()
+    if name == "tile.h":
+        text = _replace_class(text, "tile_shared_storage_t", SHARED_STORAGE)
+        # CPU-only declarations: a reserved-register / static storage pointer and a float4 stand-in
+        # (MSL has a builtin float4 with the same layout and members)
+        text = re.sub(r"struct alignas\(16\) float4 \{[^}]*\};", "", text)
+    return text
+
+
+RVALUE_REF = re.compile(r"(?<=[\w>])&&(?=[\s)>,])")  # T&& x: Metal wants an address space on these too
+
+
+def _qualify_tile(line: str, name: str) -> str:
+    code, sep, comment = line.partition("//")
+    # reduction/scan functors: by value, so operands may come from the threadgroup arena or registers
+    code = code.replace("operator()(const T& a, const T& b) const", "operator()(T a, T b) const")
+
+    code = re.sub(r"\bthread\b", "thread_", code)  # Warp names locals `thread`; it is a Metal keyword
+    code = RVALUE_REF.sub(" thread&&", code)
+    code = re.sub(r"(?<=\))&(?= \w+[,)]?\s*$)", " thread&", code)  # `decltype(...)& adj_x,` parameters
+    # static constexpr arrays inside structs live in the constant address space
+    code = re.sub(r"^(\s+)static constexpr (?!constant)(\w+ \w+\[)", r"\1static constexpr constant \2", code)
+    # pointers into the shared arena: threadgroup. headers.qualify() makes bare pointers `device`,
+    # so mark them first, then restore `device` where the line clearly deals with array memory.
+    code = headers.qualify(code, name)
+    code = code.replace("metal::wp_cpu_", "::wp_cpu_")  # our hooks, not libm calls
+    # string literals (bounds-check labels) live in the constant address space
+    code = code.replace("const char device* storage", "const constant char* storage")
+    # the global-tile iterator reads strides/offsets copied into thread-local structs
+    code = code.replace("const int device* byte_strides, const int device* tile_offset",
+                        "const int thread* byte_strides, const int thread* tile_offset")
+    return code + sep + comment
+
+
+ARRAY_CONTEXT = re.compile(r"\.data\.data|\bglobal\b|array_t")
+DECLARED = re.compile(r"(\w+)\s*(?:=|$)")
+# pointers to tile *objects* (e.g. tile_register_like(this)) point at thread-local structs, not arena data
+TILE_OBJECT_PTR = re.compile(r"\b(Tile\w*|tile_\w+_t(?:<[^;()]*?>)?|tile_shared_storage_t) device\*")
+
+
+# Helpers that take an element pointer from either a global tile (array: device) or a shared tile
+# (arena: threadgroup). Metal can't template over address spaces, so each gets a device twin.
+TWIN_FUNCS = ("tile_atomic_add_value", "tile_adj_atomic_add_value")
+
+
+def _add_device_twins(text: str) -> str:
+    for name in TWIN_FUNCS:
+        m = re.search(rf"^template <typename T> inline CUDA_CALLABLE T {name}\(T threadgroup\* ptr, T value\)\n\{{", text, re.M)
+        if not m:
+            raise ValueError(f"tile helper {name} not found; Warp's tile.h changed")
+        end = text.index("\n}", m.end()) + 2
+        fn = text[m.start():end]
+        text = text[:end] + "\n" + fn.replace("T threadgroup* ptr", "T device* ptr") + text[end:]
+    return text
+
+
+def _pointers_to_threadgroup(chunk: str) -> str:
+    """headers.qualify() made every bare pointer `device`. In tile code most of them point into the shared
+    arena (threadgroup). Decide per declaration by origin: initialised from array memory (`.data.data`, or a
+    pointer already known to be device) stays device; everything else becomes threadgroup."""
+    lines = chunk.splitlines()
+    device_vars: set[str] = set()
+    out = []
+    for i, line in enumerate(lines):
+        if "device" not in line:
+            out.append(line)
+            continue
+        stmt = line if line.rstrip().endswith((";", "{", "}")) or i + 1 >= len(lines) else line + " " + lines[i + 1]
+        names = set(re.findall(r"\b\w+\b", stmt))
+        is_device = bool(ARRAY_CONTEXT.search(stmt)) or bool(names & device_vars)
+        if is_device:
+            m = re.search(r"device[*&]\s*(\w+)\s*(?:=|$)", line)
+            if m:
+                device_vars.add(m.group(1))
+        else:
+            line = TILE_OBJECT_PTR.sub(r"\1 thread*", line)
+            line = line.replace(" device*", " threadgroup*").replace(" device&", " threadgroup&")
+        out.append(line)
+    text = "\n".join(out)
+    text = _add_device_twins(text)
+    # tile_shared_t::Storage hands out references to arena elements
+    text = re.sub(r"(struct Storage \{.*?\n    \};)",
+                  lambda m: m.group(1).replace("T thread& operator()", "T threadgroup& operator()"), text, flags=re.S)
+    return text
+
+
+def _inline(name: str, seen: set) -> str:
+    if name in seen:
+        return ""
+    seen.add(name)
+    out = []
+    for line in _source(name).splitlines():
+        m = re.match(r'\s*#include\s+[<"]([^">]+)[">]', line)
+        if m:
+            inc = m.group(1)
+            out.append(_inline(inc, seen) if inc in TILE_FILES else f"// skipped include {inc}")
+            continue
+        if line.strip() == "#pragma once":
+            continue
+        out.append(_qualify_tile(line, name))
+    return "\n".join(out)
+
+
+# Warp's CPU tile path also allocates *temporary* block scratch from the arena at run time (reductions,
+# scans, extract, tile_from_thread: up to block_dim x (sizeof(T) + 1) bytes), which Warp's static
+# shared-memory accounting does not include because CUDA does those with warp shuffles. Reserve per-lane
+# headroom for elements up to a mat44 of float (64 bytes) plus a flag byte.
+SCRATCH_PER_LANE = 64 + 1 + 3
+SCRATCH_FIXED = 256
+
+
+def arena_bytes(block_dim: int, shared_bytes: int, limit: int | None = None) -> int:
+    """Threadgroup memory a tile launch needs: allocator slots + the kernel's tiles + temporary scratch.
+    Raises if the slots and tiles alone exceed `limit`; the scratch headroom is clipped to fit."""
+    need = block_dim * ARENA_SLOT_BYTES + int(shared_bytes)
+    total = need + block_dim * SCRATCH_PER_LANE + SCRATCH_FIXED
+    if limit is not None:
+        if need > limit:
+            raise RuntimeError(f"tile kernel needs {need} bytes of threadgroup memory (block_dim={block_dim}); "
+                               f"this GPU allows {limit}")
+        total = min(total, limit)
+    return max(16, (total + 15) // 16 * 16)
+
+
+_TILE_HEADER = None
+DROPPED: list[tuple[str, str]] = []
+
+
+def build_tile_header() -> str:
+    global _TILE_HEADER
+    if _TILE_HEADER is None:
+        headers.build_header()  # tile code relies on the core header's state (and its DROP stats)
+        seen: set = set()
+        text = "\n".join(_inline(f, seen) for f in TILE_FILES)
+        stats = headers.collections.Counter()
+        before = len(headers.DROPPED)
+        body = headers.filter_chunks(text, stats)
+        DROPPED[:] = headers.DROPPED[before:]
+        del headers.DROPPED[before:]
+        _TILE_HEADER = PRELUDE + _pointers_to_threadgroup(body)
+    return _TILE_HEADER

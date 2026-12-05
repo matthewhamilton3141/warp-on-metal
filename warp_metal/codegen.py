@@ -1,13 +1,17 @@
 """Warp's generated CUDA C++ -> Metal Shading Language.
 
 Contract (other modules rely on these signatures):
-    cuda_source(kernel) -> str
-        The CUDA C++ Warp generates for the kernel's whole module (forward only).
+    cuda_source(kernel, block_dim=None) -> str
+        The CUDA C++ Warp generates for the kernel's whole module (forward only). block_dim selects
+        the module variant (WP_TILE_BLOCK_DIM), which tile kernels depend on.
     to_msl(cuda_src, header) -> (msl_src, {kernel_entry_name: [param names in order]})
         Every forward kernel in the module becomes `kernel void <entry>(constant <entry>_params& _p
         [[buffer(0)]], uint _tid [[thread_position_in_grid]])`. <entry>_params has one field per
         CUDA kernel parameter, same order and types, starting with `dim` (launch_bounds_t<N>).
         The host packs exactly that struct (see runtime.launch).
+        Modules that use tiles also get the tile header (tiles.py), and each of their kernels takes
+        `threadgroup char* _wp_smem [[threadgroup(0)]]`: the host must set threadgroup memory 0 to
+        tiles.arena_bytes(...) for those launches.
 """
 
 from __future__ import annotations
@@ -17,10 +21,14 @@ import warnings
 
 from warp._src.context import ModuleBuilder
 
-def cuda_source(kernel) -> str:
+def cuda_source(kernel, block_dim=None) -> str:
     mod = kernel.module
     opts = dict(mod.options)
     opts["enable_backward"] = False
+    # No CUDA arch: tile builtins (tile_matmul, fft, cholesky) skip MathDx LTO and emit Warp's portable code
+    opts["output_arch"] = None
+    if block_dim is not None:
+        opts["block_dim"] = int(block_dim)
     return ModuleBuilder(mod, opts, target="cuda").codegen("cuda")
 
 
@@ -72,6 +80,10 @@ def _check_fp64(src: str, kernels: dict, params_by_kernel: dict) -> bool:
 
 def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     """Rewrite Warp's generated CUDA module into MSL. Returns (source, {kernel name: param names})."""
+    uses_tiles = "wp::tile_" in src
+    if uses_tiles:
+        from . import tiles
+        header = header + tiles.build_tile_header()
     src = src.replace('#include "builtin.h"', header).replace('#include "deterministic.h"', "")
     kernels = {}
 
@@ -84,6 +96,13 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
         kernels[name] = names
         struct = f"struct {name}_params {{\n" + "".join(f"    {p};\n" for p in params) + "};\n"
         unpack = "".join(f"    {p} = _p.{n};\n" for p, n in zip(params, names))
+        if uses_tiles:
+            # Tile shared memory: the host-sized threadgroup arena helpers reach at threadgroup address 0
+            # (see tiles.py). The never-taken store keeps the compiler from dropping the allocation.
+            return (f"{struct}\nkernel void {name}(constant {name}_params& _p [[buffer(0)]],\n"
+                    f"    threadgroup char* _wp_smem [[threadgroup(0)]],\n"
+                    f"    uint _tid [[thread_position_in_grid]])\n{{\n"
+                    f"    if (_tid == 0xFFFFFFFFu) _wp_smem[0] = 0;\n{unpack}")
         return (f"{struct}\nkernel void {name}(constant {name}_params& _p [[buffer(0)]],\n"
                 f"    uint _tid [[thread_position_in_grid]])\n{{\n{unpack}")
 
