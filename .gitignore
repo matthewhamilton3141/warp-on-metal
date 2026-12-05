@@ -2,3 +2,4 @@
 __pycache__/
 spike/hdr/
 .DS_Store
+build/

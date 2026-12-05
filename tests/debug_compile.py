@@ -1,13 +1,14 @@
 """Compile one test kernel through warp_on_metal and show each error with its source line."""
 import re, sys, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent)); sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import warp as wp
 wp.config.quiet = True; wp.init()
-import Metal, warp_on_metal as wm
+import Metal
+from warp_metal import runtime as wm
 import kernels  # test kernels live here
 k = getattr(kernels, sys.argv[1] if len(sys.argv) > 1 else "integrate")
-msl, kernels = wm.to_msl(wm.cuda_source(k))
-pathlib.Path(__file__).parent.joinpath("hdr", f"{k.key}.metal").write_text(msl)
+msl, kernels = wm.to_msl(wm.cuda_source(k), wm.HEADER)
+(pathlib.Path(__file__).resolve().parents[1] / "build" / f"{k.key}.metal").write_text(msl)
 lib, err = wm.dev.newLibraryWithSource_options_error_(msl, Metal.MTLCompileOptions.new(), None)
 if lib is not None:
     print("OK"); sys.exit()

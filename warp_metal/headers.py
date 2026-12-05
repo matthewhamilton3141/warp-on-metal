@@ -1,4 +1,7 @@
-"""Experiment: mechanically convert Warp's native headers to MSL and count what the Metal compiler rejects.
+"""Mechanically convert Warp's native headers to MSL and count what the Metal compiler rejects.
+
+Contract: build_header() -> str  (MSL source of Warp's native headers, cached per process)
+Run `python -m warp_metal.headers` to compile the header alone and print grouped errors.
 
 Rules: references and pointers written in Warp's clang-format style (`T& x`, `T* x`) get an
 explicit address space: references -> thread, pointers -> device. Includes are inlined; headers
@@ -6,8 +9,6 @@ outside the math core are skipped for now.
 """
 import collections, pathlib, re, sys
 import warp
-sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import mtl
 
 NATIVE = pathlib.Path(warp.__file__).parent / "native"
 CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "array.h", "range.h"]
@@ -130,19 +131,30 @@ inline float mtl_cbrt(float x) { return metal::sign(x) * metal::pow(metal::abs(x
 CORE.remove("crt.h")
 
 
+_HEADER = None
+
+
 def build_header() -> str:
-    """Warp's native headers, converted to MSL (no kernels)."""
-    seen.clear(); STATS.clear()
-    return PRELUDE + filter_chunks(inline("builtin.h"), STATS)
+    """Warp's native headers, converted to MSL (no kernels). Cached per process."""
+    global _HEADER
+    if _HEADER is None:
+        seen.clear(); STATS.clear()
+        _HEADER = PRELUDE + filter_chunks(inline("builtin.h"), STATS)
+    return _HEADER
 
 
 def check(argv):
+    from .runtime import dev
+    import Metal
     src = build_header() + "\nkernel void _probe() {}\n"
     print("dropped top-level decls:", STATS["dropped"])
-    (pathlib.Path(__file__).parent / "hdr" / "warp_core.metal").write_text(src)
+    out = pathlib.Path(__file__).parent.parent / "build" / "warp_core.metal"
+    out.parent.mkdir(exist_ok=True); out.write_text(src)
     print(f"{src.count(chr(10))} lines")
     try:
-        mtl.compile(src)
+        lib, err = dev.newLibraryWithSource_options_error_(src, Metal.MTLCompileOptions.new(), None)
+        if lib is None:
+            raise RuntimeError(str(err.localizedDescription()))
         print("COMPILED CLEAN")
     except RuntimeError as e:
         msg = str(e)
