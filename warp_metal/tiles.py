@@ -149,6 +149,12 @@ def _source(name: str) -> str:
         # CPU-only declarations: a reserved-register / static storage pointer and a float4 stand-in
         # (MSL has a builtin float4 with the same layout and members)
         text = re.sub(r"struct alignas\(16\) float4 \{[^}]*\};", "", text)
+        # Shared tiles' copy_from_global / copy_to_global have a float4 path (dense tile, contiguous rows,
+        # 16-byte aligned) that Warp compiles for CUDA only. Metal has float4 and benefits as much: the
+        # scalar path computes a coordinate and bounds check per element. Take it on Metal too.
+        guard = "#if defined(__CUDA_ARCH__)\n        if constexpr (Layout::Shape::N >= 2) {\n            using Check = tile_vectorized_check_t"
+        assert text.count(guard) == 2, "Warp's vectorized tile copy paths moved"
+        text = text.replace(guard, guard.replace("#if defined(__CUDA_ARCH__)", "#if 1  // Metal: vectorized copies"))
     if name == "tile_matmul.h":
         # Warp's cooperative scalar GEMM becomes the fallback of SIMD_MATMUL's dispatcher, which is
         # inserted right after the partitioned_gemm namespace (before tile_matmul* use it).
@@ -221,9 +227,14 @@ def _pointers_to_threadgroup(chunk: str) -> str:
             continue
         stmt = line if line.rstrip().endswith((";", "{", "}")) or i + 1 >= len(lines) else line + " " + lines[i + 1]
         names = set(re.findall(r"\b\w+\b", stmt))
+        # A declaration is decided by its initialiser, not its own name: copy_to_global's `dest128` is
+        # device, copy_from_global's is threadgroup.
+        m = re.search(r"device[*&]\s*(\w+)\s*(?:=|$)", line)
+        if m:
+            names.discard(m.group(1))
+            device_vars.discard(m.group(1))
         is_device = bool(ARRAY_CONTEXT.search(stmt)) or bool(names & device_vars)
         if is_device:
-            m = re.search(r"device[*&]\s*(\w+)\s*(?:=|$)", line)
             if m:
                 device_vars.add(m.group(1))
         else:
@@ -263,7 +274,7 @@ def _inline(name: str, seen: set) -> str:
 # tiles with compile-time shapes/strides. _source() renames Warp's version to scalar_matmul_portable; this
 # dispatcher sends float tiles whose dims are multiples of 8 (row- or column-major) to simdgroup_matrix 8x8
 # multiply-accumulate (Apple GPU matrix hardware, M1-M4), and everything else to Warp's portable code.
-# Each simdgroup owns a 2x2 grid of 8x8 output blocks (or 1x1 at the edges) to reuse operand loads.
+# Each simdgroup owns an RU x RV grid of 8x8 output blocks, sized so the work splits evenly (wpm_mm_pick).
 SIMD_MATMUL = r"""
 namespace wp {
 namespace partitioned_gemm {
@@ -295,39 +306,58 @@ inline void wpm_mm_store(thread const metal::simdgroup_float8x8& m, threadgroup 
         metal::simdgroup_store(m, p, wpm_mm_ld<Layout>(), ulong2(row, col), true);
 }
 
+// Register block per simdgroup: RU x RV blocks of 8x8 (RU, RV in {1, 2, 4} dividing the block grid). Chosen
+// at compile time to minimise the multiply-accumulates on the busiest simdgroup (rounds * RU * RV), then
+// the operand loads per k-step ((RU + RV) * rounds).
+constexpr int wpm_mm_cost(int BM, int BN, int nsg, int ru, int rv)
+{
+    if (BM % ru || BN % rv)
+        return 1 << 30;
+    const int rounds = ((BM / ru) * (BN / rv) + nsg - 1) / nsg;
+    return rounds * ru * rv * 64 + rounds * (ru + rv);
+}
+constexpr int wpm_mm_pick(int BM, int BN, int nsg)  // returns ru * 8 + rv
+{
+    int best = 9, cost = wpm_mm_cost(BM, BN, nsg, 1, 1);
+    for (int ru = 1; ru <= 4; ru *= 2)
+        for (int rv = 1; rv <= 4; rv *= 2)
+            if (wpm_mm_cost(BM, BN, nsg, ru, rv) < cost) {
+                cost = wpm_mm_cost(BM, BN, nsg, ru, rv);
+                best = ru * 8 + rv;
+            }
+    return best;
+}
+
 template <bool Accumulate, typename LayoutA, typename LayoutB, typename LayoutC>
 inline void wpm_simd_matmul(const threadgroup float* a, const threadgroup float* b, threadgroup float* c, bool read_c)
 {
     constexpr int M = LayoutC::Shape::dim(0), N = LayoutC::Shape::dim(1), K = LayoutA::Shape::dim(1);
-    constexpr int BM = M / 8, BN = N / 8;
-    constexpr int GM = (BM + 1) / 2, GN = (BN + 1) / 2;  // 2x2 groups of blocks
+    constexpr int BM = M / 8, BN = N / 8, NSG = WP_TILE_BLOCK_DIM / 32;
+    constexpr int RU = wpm_mm_pick(BM, BN, NSG) / 8, RV = wpm_mm_pick(BM, BN, NSG) % 8;
+    constexpr int GN = BN / RV, G = (BM / RU) * GN;
     const int sg = int(__metal_get_simdgroup_index_in_threadgroup(uint()));
-    const int nsg = WP_TILE_BLOCK_DIM / 32;
-    for (int g = sg; g < GM * GN; g += nsg) {
-        const int bi = (g / GN) * 2, bj = (g % GN) * 2;
-        const bool two_i = bi + 1 < BM, two_j = bj + 1 < BN;
-        metal::simdgroup_float8x8 acc[2][2];
-        for (int u = 0; u < 2; ++u)
-            for (int v = 0; v < 2; ++v) {
+    for (int g = sg; g < G; g += NSG) {
+        const int bi = (g / GN) * RU, bj = (g % GN) * RV;
+        metal::simdgroup_float8x8 acc[RU][RV];
+        for (int u = 0; u < RU; ++u)
+            for (int v = 0; v < RV; ++v) {
                 acc[u][v] = metal::simdgroup_float8x8(0.0f);
-                if (read_c && (u == 0 || two_i) && (v == 0 || two_j))
+                if (read_c)
                     wpm_mm_load<LayoutC>(acc[u][v], c, (bi + u) * 8, (bj + v) * 8);
             }
         for (int k = 0; k < K; k += 8) {
-            metal::simdgroup_float8x8 ma[2], mb[2];
-            wpm_mm_load<LayoutA>(ma[0], a, bi * 8, k);
-            if (two_i) wpm_mm_load<LayoutA>(ma[1], a, (bi + 1) * 8, k);
-            wpm_mm_load<LayoutB>(mb[0], b, k, bj * 8);
-            if (two_j) wpm_mm_load<LayoutB>(mb[1], b, k, (bj + 1) * 8);
-            metal::simdgroup_multiply_accumulate(acc[0][0], ma[0], mb[0], acc[0][0]);
-            if (two_j) metal::simdgroup_multiply_accumulate(acc[0][1], ma[0], mb[1], acc[0][1]);
-            if (two_i) metal::simdgroup_multiply_accumulate(acc[1][0], ma[1], mb[0], acc[1][0]);
-            if (two_i && two_j) metal::simdgroup_multiply_accumulate(acc[1][1], ma[1], mb[1], acc[1][1]);
+            metal::simdgroup_float8x8 ma[RU], mb[RV];
+            for (int u = 0; u < RU; ++u)
+                wpm_mm_load<LayoutA>(ma[u], a, (bi + u) * 8, k);
+            for (int v = 0; v < RV; ++v)
+                wpm_mm_load<LayoutB>(mb[v], b, k, (bj + v) * 8);
+            for (int u = 0; u < RU; ++u)
+                for (int v = 0; v < RV; ++v)
+                    metal::simdgroup_multiply_accumulate(acc[u][v], ma[u], mb[v], acc[u][v]);
         }
-        for (int u = 0; u < 2; ++u)
-            for (int v = 0; v < 2; ++v)
-                if ((u == 0 || two_i) && (v == 0 || two_j))
-                    wpm_mm_store<LayoutC>(acc[u][v], c, (bi + u) * 8, (bj + v) * 8);
+        for (int u = 0; u < RU; ++u)
+            for (int v = 0; v < RV; ++v)
+                wpm_mm_store<LayoutC>(acc[u][v], c, (bi + u) * 8, (bj + v) * 8);
     }
 }
 

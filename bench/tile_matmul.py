@@ -1,4 +1,4 @@
-"""GEMM via wp.tile_matmul on Metal (Warp's portable tile path) vs numpy (Accelerate) and Warp CPU.
+"""GEMM via wp.tile_matmul on Metal (simdgroup_matrix, or Warp's portable GEMM when K-tile % 8 != 0) vs numpy (Accelerate) and Warp CPU.
 
 Run: .venv/bin/python bench/tile_matmul.py
 """

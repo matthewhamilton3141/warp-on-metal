@@ -134,6 +134,34 @@ def test_matmul(block_dim):
     np.testing.assert_allclose(m[2].numpy(), C.numpy(), rtol=1e-4, atol=1e-4)
 
 
+def _gemm_kernel(TM, TN, TK, shift):
+    @wp.kernel(module="unique")
+    def gemm(A: wp.array2d(dtype=float), B: wp.array2d(dtype=float), C: wp.array2d(dtype=float)):
+        i, j = wp.tid()
+        acc = wp.tile_zeros(shape=(TM, TN), dtype=float)
+        for k in range((A.shape[1] - shift) // TK):
+            a = wp.tile_load(A, shape=(TM, TK), offset=(i * TM, k * TK + shift))
+            b = wp.tile_load(B, shape=(TK, TN), offset=(k * TK, j * TN))
+            wp.tile_matmul(a, b, acc)
+        wp.tile_store(C, acc, offset=(i * TM, j * TN))
+    return gemm
+
+
+# Register-block shapes per simdgroup (wpm_mm_pick): 3x5 blocks of 8x8 (1x1 each), 8x8 blocks over 8
+# simdgroups (2x4), one simdgroup doing all of a 4x8 grid (4x4, two rounds). shift=1 starts A's tiles one
+# column in, so rows are not 16-byte aligned and loads take the scalar path instead of float4.
+@pytest.mark.parametrize("TM,TN,TK,block_dim,shift", [(24, 40, 8, 64, 0), (64, 64, 16, 256, 0),
+                                                      (32, 64, 16, 32, 0), (32, 32, 16, 128, 1)])
+def test_matmul_register_blocks_and_alignment(TM, TN, TK, block_dim, shift):
+    M, N, K = 2 * TM, 3 * TN, 4 * TK
+    A = rng.standard_normal((M, K + shift)).astype(np.float32)
+    B = rng.standard_normal((K, N)).astype(np.float32)
+    mA, mB, mC = wm.from_numpy(A, wp.float32), wm.from_numpy(B, wp.float32), wm.zeros((M, N), wp.float32)
+    wm.launch_tiled(_gemm_kernel(TM, TN, TK, shift), (M // TM, N // TN), [mA, mB, mC], block_dim=block_dim)
+    wm.synchronize()
+    np.testing.assert_allclose(mC.numpy(), A[:, shift:] @ B, rtol=1e-4, atol=1e-4)
+
+
 def test_tile_atomic_add():
     n = 32
     a = cpu(np.ones(n * tk.TILE, np.float32))
