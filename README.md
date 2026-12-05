@@ -14,14 +14,14 @@ wm.synchronize()
 wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.HashGrid / wp.Mesh with device="metal"
 ```
 
-## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 137 tests)
+## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 147 tests)
 
 | Area | Status |
 |---|---|
 | **Kernel language** | scalar/vec/mat/quat/transform/spatial math, control flow, `@wp.func`, structs (incl. array fields), 1–4D launches and arrays, views, rand/noise, atomics, `svd3`/`eig3` |
 | **Reverse mode** | backward kernels, `wp.Tape` record / `backward()` / `zero()`. Gradients match CPU to ~1e-6 (FK, particle rollouts, atomics, early returns, structs). Warp's differentiable fluid example optimises with the same losses as CPU |
 | **Tiles** | load/store, elementwise and `tile_map`, reductions, scans, transpose/broadcast/view/reshape, atomics, `tile_matmul`, Cholesky, FFT, sort. Warp's CUDA-only `tile_nbody` and `tile_stream_compaction` examples run unmodified |
-| **Geometry** | `wp.HashGrid` (GPU build), `wp.Mesh` and `wp.Bvh` (built and refit by Warp on the CPU, then mirrored to the GPU): point, ray and AABB queries. Warp's SPH and DEM example kernels run unmodified |
+| **Geometry** | `wp.HashGrid` (GPU build: radix sort, O(points)), `wp.Mesh` and `wp.Bvh` (built and refit by Warp on the CPU, then mirrored to the GPU): point, ray and AABB queries. Warp's SPH and DEM example kernels run unmodified |
 | **Real code** | Newton's cloth example runs unmodified with every kernel on the GPU. Warp's stable-fluid example runs unmodified |
 | **Not supported** | fp64 data (Apple GPUs have none; fp64 locals run as fp32 with a warning), fp16/bf16 tiles, volumes, tile mesh/BVH queries, streams and graph capture |
 
@@ -29,19 +29,21 @@ wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.Ha
 
 | Workload | Warp CPU | Metal | Speedup |
 |---|---:|---:|---:|
-| Newton cloth, 64×32 | 2,323 ms/frame | 95 ms/frame | 24× |
+| Newton cloth, 64×32 | 1,178 ms/frame | 33 ms/frame | 35× |
 | Stable fluid, 256×128 (210 launches/frame) | 36 ms/frame | 6.6 ms/frame | 5.5× |
 | Batched 7-joint FK, 16k envs | 1.9 ms | 0.067 ms | 28× |
 | Batched 7-joint FK, 1M envs | 85 ms | 1.27 ms | 67× |
-| Hash grid build, 100k points | 0.98 ms | 1.72 ms | 0.6× (slower) |
+| Hash grid build, 100k points, 128³ grid | 0.68 ms | 0.23 ms | 3× |
+| Hash grid build, 1M points, 128³ grid | 6.2 ms | 1.57 ms | 4× |
 
 `tile_matmul`, 1024³ fp32 GEMM:
 
 | Path | GFLOP/s |
 |---|---:|
-| Apple MPS (GPU, reference) | 3,218 |
-| **warp-metal `tile_matmul`, 64×64×16 tiles** | **2,071** |
-| Accelerate (CPU, numpy) | 1,890 |
+| Apple MPS (GPU, reference) | 3,215 |
+| **warp-metal `tile_matmul`, 64×64×256 tiles** | **3,032** |
+| warp-metal `tile_matmul`, 64×64×16 tiles | 2,932 |
+| Accelerate (CPU, numpy) | 1,885 |
 | Warp CPU `tile_matmul` | 42 |
 
 Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
@@ -50,7 +52,7 @@ Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
 
 - **Address spaces.** Metal needs one on every pointer and reference. Pointers into arrays become `device`, tile arena pointers `threadgroup`, locals `thread`; each declaration is decided by what it is initialised from.
 - **No `goto`, no recursion.** Warp's reverse-mode code jumps forward for early returns; these become a pending-jump flag. BVH traversal already uses an explicit stack.
-- **Tiles.** Warp's CPU tile path (blocks as cooperating lanes) is converted, over a host-sized threadgroup arena. `tile_matmul` uses `simdgroup_float8x8` multiply-accumulate, float4 global↔shared copies, and keeps a loop's accumulator in registers when the loop only accumulates into it.
+- **Tiles.** Warp's CPU tile path (blocks as cooperating lanes) is converted, over a host-sized threadgroup arena. `tile_matmul` uses `simdgroup_float8x8` multiply-accumulate. When a loop only feeds `tile_load`s into `tile_matmul`, codegen reads the operands straight from device memory and keeps the accumulator in registers, in a generated struct whose fragments are named members: Metal won't keep an array of them in registers (890 vs 3,000 GFLOP/s). Those tiles then take no threadgroup memory, so more threadgroups fit per GPU core.
 - **Undefined reads.** Warp declares every SSA local up front and a branch can leave one unassigned. Metal's optimiser treats reading it as UB and produced kernels that never finished, so locals are zero-initialised.
 
 ## Layout
