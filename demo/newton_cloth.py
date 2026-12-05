@@ -18,9 +18,12 @@ import sys
 import time
 import types
 
+import os  # noqa: E402
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "demo"))
+# WARP_METAL_ROOT=<checkout> runs the demo against another checkout's warp_metal (e.g. an agent worktree)
+sys.path.insert(0, os.environ.get("WARP_METAL_ROOT", str(ROOT)))
 
 import numpy as np  # noqa: E402
 import warp as wp  # noqa: E402
