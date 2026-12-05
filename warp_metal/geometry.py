@@ -26,6 +26,7 @@ from .runtime import HEADER, dev
 
 _RW = Metal.MTLResourceUsageRead | Metal.MTLResourceUsageWrite
 _SCAN_BLOCK = 1024  # elements per threadgroup in the prefix scan (one per thread)
+_RS_BLOCK = 1024    # points per radix-sort block (RS_BLOCK in the kernels)
 
 
 # ---------------------------------------------------------------- raw MSL kernels on the shared stream
@@ -233,11 +234,148 @@ kernel void hg_sort_cells(constant hg_params& P [[buffer(0)]], uint c [[thread_p
             P.point_keys[i] = wp::hash_grid_point_key((int)c, P.groups[P.point_ids[i]]);
     }
 }
+
+// ---- Ungrouped builds: O(points), not O(cells). A 128^3 grid has 2.1M cells; clearing and scanning them
+// every build cost about 1 ms whatever the point count. Instead: clear only the cells the previous build
+// filled (empty cells keep cell_starts == cell_ends), radix-sort (cell, id) pairs by cell, and mark each
+// cell's run in the sorted order. LSD radix passes are stable, so ids stay ascending inside a cell, the
+// order Warp's own build produces.
+struct rs_params {
+    device const float* points;
+    device int* keys_in;   device int* vals_in;     // this pass's input (cell, point id)
+    device int* keys_out;  device int* vals_out;    // this pass's output
+    device int* hist;                               // 256 digit counts per block, digit-major
+    device int* cell_starts;
+    device int* cell_ends;
+    device const int* prev_cells;                   // previous build's sorted cells
+    int n;
+    int prev_n;
+    int shift;
+    int num_blocks;
+    int dim_x, dim_y, dim_z;
+    float cell_width_inv;
+};
+constant int RS_BLOCK = 1024;  // elements per radix block
+
+kernel void hg_reset_prev(constant rs_params& P [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if ((int)i >= P.prev_n) return;
+    int c = P.prev_cells[i];
+    P.cell_starts[c] = 0;
+    P.cell_ends[c] = 0;
+}
+
+kernel void hg_keys(constant rs_params& P [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if ((int)i >= P.n) return;
+    wp::HashGrid g;  // only the fields hash_grid_index reads
+    g.dim_x = P.dim_x; g.dim_y = P.dim_y; g.dim_z = P.dim_z;
+    g.cell_width_inv = P.cell_width_inv;
+    wp::vec_t<3, float> p(P.points[3 * i], P.points[3 * i + 1], P.points[3 * i + 2]);
+    P.keys_out[i] = wp::hash_grid_index(g, p);   // the exact function queries use
+    P.vals_out[i] = (int)i;
+}
+
+// Digit histogram of one block: hist[digit * num_blocks + block], so one exclusive scan over the whole
+// array gives every (digit, block) its first output slot.
+kernel void hg_rs_hist(constant rs_params& P [[buffer(0)]], uint lid [[thread_position_in_threadgroup]],
+                       uint blk [[threadgroup_position_in_grid]], uint nt [[threads_per_threadgroup]]) {
+    threadgroup atomic_int h[256];
+    for (uint d = lid; d < 256; d += nt) atomic_store_explicit(&h[d], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int base = (int)blk * RS_BLOCK, end = min(base + RS_BLOCK, P.n);
+    for (int i = base + (int)lid; i < end; i += (int)nt)
+        atomic_fetch_add_explicit(&h[(P.keys_in[i] >> P.shift) & 255], 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = lid; d < 256; d += nt) P.hist[d * P.num_blocks + blk] = atomic_load_explicit(&h[d], memory_order_relaxed);
+}
+
+// Exclusive scan of hist (256 * num_blocks entries) by one threadgroup, 1024 at a time with a carry.
+kernel void hg_rs_scan(constant rs_params& P [[buffer(0)]], uint lid [[thread_position_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup int sums[33];
+    const int total_n = 256 * P.num_blocks;
+    int carry = 0;
+    for (int base = 0; base < total_n; base += 1024) {
+        int i = base + (int)lid;
+        int v = i < total_n ? P.hist[i] : 0;
+        int total;
+        int x = block_exclusive_scan(v, lid, lane, sg, sums, total);
+        if (i < total_n) P.hist[i] = x + carry;
+        carry += total;
+    }
+}
+
+// Stable scatter. The block is split into RS_SG contiguous slices, one per simdgroup. Each simdgroup
+// walks its slice 32 elements at a time, in order; lanes with the same digit find each other with ballots,
+// one per digit bit (Metal has no match-any), and rank by lane. Pass 1 counts each slice's digits; a
+// prefix over slices turns the block's offset from the scan into each slice's first slot per digit; pass 2
+// scatters. (One simdgroup per block took 0.83 ms a pass at 1M points.)
+constant int RS_SG = 8;                       // simdgroups per block: 256 threads
+constant int RS_SLICE = RS_BLOCK / RS_SG;     // elements per simdgroup
+
+static inline uint rs_match(uint d) {         // lanes whose digit equals this lane's
+    uint eq = 0xffffffffu;
+    for (int b = 0; b < 9; ++b) {
+        const bool bit = (d >> b) & 1u;
+        const uint m = uint(ulong(simd_vote::vote_t(simd_ballot(bit))));
+        eq &= bit ? m : ~m;
+    }
+    return eq;
+}
+
+kernel void hg_rs_scatter(constant rs_params& P [[buffer(0)]], uint lid [[thread_position_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                          uint blk [[threadgroup_position_in_grid]]) {
+    threadgroup int slot[RS_SG][256];
+    for (uint d = lid; d < 256; d += 32 * RS_SG)
+        for (int s = 0; s < RS_SG; ++s) slot[s][d] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int base = (int)blk * RS_BLOCK + (int)sg * RS_SLICE;
+    const int end = min(base + RS_SLICE, P.n);
+    const uint below = (1u << lane) - 1u;
+    for (int i0 = base; i0 < end; i0 += 32) {          // pass 1: digit counts of this slice
+        const int i = i0 + (int)lane;
+        const uint d = i < end ? (uint(P.keys_in[i]) >> P.shift) & 255u : 256u;  // 256: matches no digit
+        const uint eq = rs_match(d);
+        if (d < 256u && (eq >> lane) == 1u) slot[sg][d] += popcount(eq);       // the last lane with this digit
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint d = lid; d < 256; d += 32 * RS_SG) {    // first slot of each digit in each slice
+        int run = P.hist[d * P.num_blocks + blk];
+        for (int s = 0; s < RS_SG; ++s) { const int c = slot[s][d]; slot[s][d] = run; run += c; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i0 = base; i0 < end; i0 += 32) {          // pass 2: scatter, in order
+        const int i = i0 + (int)lane;
+        const bool valid = i < end;
+        const int key = valid ? P.keys_in[i] : 0;
+        const int val = valid ? P.vals_in[i] : 0;
+        const uint d = valid ? (uint(key) >> P.shift) & 255u : 256u;
+        const uint eq = rs_match(d);
+        const int start = valid ? slot[sg][d] : 0;
+        if (valid) {
+            const int dst = start + popcount(eq & below);
+            P.keys_out[dst] = key;
+            P.vals_out[dst] = val;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);  // every lane has read slot[sg][d]
+        if (valid && (eq >> lane) == 1u) slot[sg][d] = start + popcount(eq);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void hg_mark_cells(constant rs_params& P [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    if ((int)i >= P.n) return;
+    const int c = P.keys_in[i];
+    if (i == 0 || P.keys_in[i - 1] != c) P.cell_starts[c] = (int)i;
+    if ((int)i == P.n - 1 || P.keys_in[i + 1] != c) P.cell_ends[c] = (int)i + 1;
+}
 """
 
 
 def _hg_pso(fn: str):
-    return _pso("hashgrid", HEADER + _HG_SRC_TAIL, fn)
+    p = _psos.get(("hashgrid", fn))  # look up first: building the ~1 MB source string costs ~20 us per call
+    return p if p is not None else _pso("hashgrid", HEADER + _HG_SRC_TAIL, fn)
 
 
 class HashGrid:
@@ -258,8 +396,12 @@ class HashGrid:
         self.num_blocks = -(-self.num_cells // _SCAN_BLOCK)
         self.cell_starts = runtime.zeros(self.num_cells, wp.int32)
         self.cell_ends = runtime.zeros(self.num_cells, wp.int32)
-        self.counts = runtime.zeros(self.num_cells, wp.int32)
-        self.block_sums = runtime.zeros(max(self.num_blocks, 1), wp.int32)
+        self.counts = None       # per-cell scratch for grouped builds only, allocated on first use
+        self.block_sums = None
+        self.hist = None         # radix digit counts, 256 per block of points
+        self._last_n = 0         # points in the previous build: their cells are the ones to clear
+        # bits of a cell index: LSD radix passes of 8 bits each
+        self._radix_passes = -(-max(1, (self.num_cells - 1).bit_length()) // 8)
         self._desc = runtime.zeros(_HG_DESC.size // 4, wp.int32)
         self.id = _addr(self._desc)[0]
         self.max_points = 0
@@ -285,6 +427,7 @@ class HashGrid:
             self.point_ids = runtime.zeros(cap, wp.int32)
             self.tmp_cells = runtime.empty(cap, wp.int32)
             self.ranks = runtime.empty(cap, wp.int32)
+            self.hist = runtime.empty(256 * -(-cap // _RS_BLOCK), wp.int32)
             self.max_points = cap
         if with_groups and self.max_keys < self.max_points:
             self.point_keys = runtime.zeros(self.max_points, wp.uint64)
@@ -295,7 +438,7 @@ class HashGrid:
         self.reserved = True
 
     def _buffers(self):
-        arrs = [self.cell_starts, self.cell_ends, self.counts, self.block_sums, self._desc,
+        arrs = [self.cell_starts, self.cell_ends, self.counts, self.block_sums, self._desc, self.hist,
                 self.point_cells, self.point_ids, self.tmp_cells, self.ranks, self.point_keys]
         return [_addr(a)[1] for a in arrs if a is not None]
 
@@ -322,22 +465,67 @@ class HashGrid:
             raise RuntimeError("groups should be an int32 array with one entry per point")
         n = points.shape[0]
         grouped = groups is not None
-        self._reserve(max(n, 1), grouped)
-        self.groups = groups
         cw_inv = float(np.float32(1.0) / np.float32(radius))
-
         pts_addr, pts_buf = _addr(points) if n else (0, None)
-        grp_addr, grp_buf = _addr(groups) if grouped else (0, None)
+        if grouped:
+            self._build_grouped(points, groups, n, cw_inv, pts_addr, pts_buf)
+        else:
+            self._build_sorted(n, cw_inv, pts_addr, pts_buf)
+        self._write_desc(n, radius, grouped)
+        self._last_n = n
+        self.reserved = True
+
+    def _rs_params(self, pts=0, kin=0, vin=0, kout=0, vout=0, prev=0, n=0, prev_n=0, shift=0, nb=0, cw_inv=1.0) -> bytes:
+        return (_Struct().add("Q", pts).add("Q", kin).add("Q", vin).add("Q", kout).add("Q", vout)
+                .add("Q", _addr(self.hist)[0]).add("Q", _addr(self.cell_starts)[0]).add("Q", _addr(self.cell_ends)[0])
+                .add("Q", prev).add("i", n).add("i", prev_n).add("i", shift).add("i", nb)
+                .add("i", self.dim[0]).add("i", self.dim[1]).add("i", self.dim[2]).add("f", cw_inv).bytes())
+
+    def _build_sorted(self, n: int, cw_inv: float, pts_addr: int, pts_buf):
+        """O(points) build: clear the previous build's cells, radix-sort (cell, id) by cell, mark runs."""
+        if self._last_n:  # before any reallocation: reads the previous build's sorted cells
+            prev = self.point_cells
+            _enqueue(_hg_pso("hg_reset_prev"), self._rs_params(prev=_addr(prev)[0], prev_n=self._last_n),
+                     self._buffers(), self._last_n)
+        self.groups = None
+        self._reserve(max(n, 1))
+        if n == 0:
+            return
+        bufs = self._buffers() + [pts_buf]
+        nb = -(-n // _RS_BLOCK)
+        work = (self.tmp_cells, self.ranks)
+        final = (self.point_cells, self.point_ids)
+        # an odd number of passes ends in the buffer it didn't start in: start where the result lands last
+        cur, nxt = (work, final) if self._radix_passes % 2 else (final, work)
+        a = lambda pair: (_addr(pair[0])[0], _addr(pair[1])[0])
+        _enqueue(_hg_pso("hg_keys"), self._rs_params(pts=pts_addr, kout=a(cur)[0], vout=a(cur)[1], n=n, cw_inv=cw_inv), bufs, n)
+        for p in range(self._radix_passes):
+            prm = self._rs_params(kin=a(cur)[0], vin=a(cur)[1], kout=a(nxt)[0], vout=a(nxt)[1], n=n, shift=8 * p, nb=nb)
+            _enqueue(_hg_pso("hg_rs_hist"), prm, bufs, nb * 256, tg=256)
+            _enqueue(_hg_pso("hg_rs_scan"), prm, bufs, _SCAN_BLOCK, tg=_SCAN_BLOCK)
+            _enqueue(_hg_pso("hg_rs_scatter"), prm, bufs, nb * 256, tg=256)  # RS_SG simdgroups per block
+            cur, nxt = nxt, cur
+        assert cur is final
+        _enqueue(_hg_pso("hg_mark_cells"), self._rs_params(kin=a(final)[0], n=n), bufs, n)
+
+    def _build_grouped(self, points, groups, n: int, cw_inv: float, pts_addr: int, pts_buf):
+        """Grouped builds: counting sort over all cells, then each cell sorted by (group, id) as Warp does.
+        O(cells) per build; grouped grids are rare."""
+        if self.counts is None:
+            self.counts = runtime.zeros(self.num_cells, wp.int32)
+            self.block_sums = runtime.zeros(max(self.num_blocks, 1), wp.int32)
+        self._reserve(max(n, 1), True)
+        self.groups = groups
+        grp_addr, grp_buf = _addr(groups)
         a = {k: _addr(getattr(self, k))[0] for k in
              ("tmp_cells", "ranks", "counts", "point_cells", "point_ids", "cell_starts", "cell_ends", "block_sums")}
         params = (_Struct().add("Q", pts_addr).add("Q", grp_addr).add("Q", a["tmp_cells"]).add("Q", a["ranks"])
                   .add("Q", a["counts"]).add("Q", a["point_cells"]).add("Q", a["point_ids"])
-                  .add("Q", _addr(self.point_keys)[0] if grouped else 0)
+                  .add("Q", _addr(self.point_keys)[0])
                   .add("Q", a["cell_starts"]).add("Q", a["cell_ends"]).add("Q", a["block_sums"])
                   .add("i", n).add("i", self.num_cells).add("i", self.dim[0]).add("i", self.dim[1])
                   .add("i", self.dim[2]).add("f", cw_inv).add("i", self.num_blocks).bytes())
         bufs = self._buffers() + [b for b in (pts_buf, grp_buf) if b is not None]
-
         C = self.num_cells
         _enqueue(_hg_pso("hg_clear"), params, bufs, C)
         _enqueue(_hg_pso("hg_count"), params, bufs, n)
@@ -346,8 +534,6 @@ class HashGrid:
         _enqueue(_hg_pso("hg_finish_cells"), params, bufs, C)
         _enqueue(_hg_pso("hg_scatter"), params, bufs, n)
         _enqueue(_hg_pso("hg_sort_cells"), params, bufs, C)
-        self._write_desc(n, radius, grouped)
-        self.reserved = True
 
     def __del__(self):
         try:

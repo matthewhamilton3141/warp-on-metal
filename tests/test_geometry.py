@@ -100,6 +100,66 @@ def test_hash_grid_grouped_matches_cpu():
     np.testing.assert_array_equal(cm.numpy(), cc.numpy())
 
 
+def _metal_counts(g, pts, r):
+    xm = wm.from_numpy(pts, wp.vec3)
+    g.build(xm, r)
+    c, f = wm.zeros(len(pts), wp.int32), wm.zeros(len(pts), wp.int32)
+    wm.launch(count_neighbors, len(pts), [g.id, xm, r, c, f])
+    wm.synchronize()
+    return c.numpy(), f.numpy()
+
+
+def _cpu_counts(dim, pts, r):
+    gc = wp.HashGrid(dim, dim, dim, device="cpu")
+    xc = _cpu(pts, wp.vec3)
+    gc.build(xc, r)
+    c, f = wp.zeros(len(pts), dtype=int, device="cpu"), wp.zeros(len(pts), dtype=int, device="cpu")
+    wp.launch(count_neighbors, len(pts), [gc.id, xc, r, c, f], device="cpu")
+    return c.numpy(), f.numpy()
+
+
+def test_hash_grid_sorted_build_clears_previous_cells():
+    """The O(points) build clears only the cells the previous build filled: points that move away, an
+    empty rebuild, and grouped builds (the counting-sort path) in between must leave no stale cells."""
+    dim, r = 24, 0.07
+    g = geometry.HashGrid(dim, dim, dim)
+    a = rng.random((4000, 3)).astype(np.float32)
+    b = (rng.random((2500, 3)) * 0.3 + 0.6).astype(np.float32)  # a different region: old cells must empty
+    for pts in (a, b):
+        for got, want in zip(_metal_counts(g, pts, r), _cpu_counts(dim, pts, r)):
+            np.testing.assert_array_equal(got, want)
+    g.build(wm.empty(0, wp.vec3), r)  # empty rebuild, then query a's positions: nothing there
+    xa = wm.from_numpy(a, wp.vec3)
+    c = wm.zeros(len(a), wp.int32)
+    wm.launch(count_group_free_neighbors, len(a), [g.id, xa, r, c])
+    wm.synchronize()
+    assert c.numpy().max() == 0
+    grp = rng.integers(0, 3, len(a)).astype(np.int32)  # grouped (O(cells)) build, then sorted again
+    g.build(xa, r, groups=wm.from_numpy(grp, wp.int32))
+    for got, want in zip(_metal_counts(g, b, r), _cpu_counts(dim, b, r)):
+        np.testing.assert_array_equal(got, want)
+
+
+@wp.kernel
+def count_group_free_neighbors(grid: wp.uint64, x: wp.array(dtype=wp.vec3), r: float, count: wp.array(dtype=int)):
+    i = wp.tid()
+    c = int(0)
+    for j in wp.hash_grid_query(grid, x[i], r):
+        c += 1
+    count[i] = c
+
+
+@pytest.mark.parametrize("dim", [1, 3, 257])
+def test_hash_grid_radix_pass_counts(dim):
+    """1 cell: one radix pass (odd: starts in the scratch buffers); 27 cells: one; 257^3 = 17M cells: four
+    passes (even: starts in the final buffers)."""
+    pts = rng.random((3000, 3)).astype(np.float32)
+    g = geometry.HashGrid(dim, dim, dim)
+    assert g._radix_passes == {1: 1, 3: 1, 257: 4}[dim]
+    for got, want in zip(_metal_counts(g, pts, 0.05), _cpu_counts(dim, pts, 0.05)):
+        np.testing.assert_array_equal(got, want)
+
+
 def test_install_routes_hash_grid():
     wm.install()
     try:
