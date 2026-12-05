@@ -19,7 +19,9 @@ seen = set()
 REF = re.compile(r"(?<!device)(?<=[\w>\]])&(?=[\s)>,])")       # T& x  -> T thread& x
 PTR = re.compile(r"(?<=[\w>\]])\*(?=[\s)>,])")      # T* x  -> T device* x
 
-ELEMENT_REF = re.compile(r"(?<!const )(?<![\w:])(T|Type)&(?=[\s)>,])")  # array.h: T& is an element in device memory
+# array.h: a non-const T& is an array element in device memory, except adjoint outputs (`T& adj_value`,
+# `T& adj_compare`), which are the caller's thread-local accumulators.
+ELEMENT_REF = re.compile(r"(?<!const )(?<![\w:])(T|Type)&(?=[\s)>,])(?!\s*adj_)")
 
 def qualify(line: str, name: str = "") -> str:
     code, sep, comment = line.partition("//")
