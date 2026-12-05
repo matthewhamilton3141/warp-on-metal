@@ -15,6 +15,7 @@ import dataclasses
 import warp as wp
 
 import warp_metal as wm
+from warp_metal import geometry
 
 _SKIP_TYPES = (str, bytes, int, float, bool, type(None))
 
@@ -48,7 +49,10 @@ def to_metal(*roots, memo: dict | None = None, max_depth: int = 4) -> dict:
             return
         seen.add(id(obj))
         for key, val in _children(obj):
-            if type(val) is wp.array and val.device.is_cpu:
+            if isinstance(val, wp.HashGrid) and not isinstance(val, geometry.HashGrid):
+                # a CPU grid's id is a host pointer the GPU can't read: give Newton a Metal grid instead
+                setattr(obj, key, geometry.HashGrid.from_warp(val))
+            elif type(val) is wp.array and val.device.is_cpu:
                 new = convert(val)
                 if isinstance(obj, dict):
                     obj[key] = new

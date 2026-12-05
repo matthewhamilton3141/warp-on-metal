@@ -12,13 +12,14 @@ import warp
 
 NATIVE = pathlib.Path(warp.__file__).parent / "native"
 # headers whose pointers/casts refer to thread-local values (only their atomics touch device memory)
-MATH_HEADERS = ("vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "svd.h")
-CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "range.h", "rand.h", "noise.h", "svd.h", "hashgrid.h"]
+MATH_HEADERS = ("vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "svd.h", "solid_angle.h")
+CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "range.h", "rand.h", "noise.h", "svd.h", "hashgrid.h", "bvh.h", "mesh.h", "solid_angle.h"]
 seen = set()
 
 REF = re.compile(r"(?<!device)(?<=[\w>\]])&(?=[\s)>,])")       # T& x  -> T thread& x
 PTR = re.compile(r"(?<=[\w>\]])\*(?=[\s)>,])")      # T* x  -> T device* x
 
+CONST_REF = re.compile(r"(\bconst\s+[\w:]+(?:<[^;(){}]*?>)?) thread&\s*(?=\w)")
 ELEMENT_REF = re.compile(r"(?<!const )(?<![\w:])(T|Type)&(?=[\s)>,])")  # array.h: T& is an element in device memory
 
 def qualify(line: str, name: str = "") -> str:
@@ -33,8 +34,21 @@ def qualify(line: str, name: str = "") -> str:
         code = code.replace("const slice_t (&slices)", "const slice_t thread (&slices)")  # reference-to-array param
         code = ELEMENT_REF.sub(r"\1 device&", code)
     code = REF.sub(" thread&", code)
+    # `const T&` becomes `const T` (params, locals, return types). A device lvalue (mesh.points[i],
+    # node->bounds) can't bind to a `thread&` in Metal, while a by-value const binds from any address
+    # space; Metal inlines everything, so the copy is free.
+    # ...except accessors that return a const reference (`const vec& v_vec(const spatial_vector&)`): they
+    # come paired with a non-const overload, and a by-value parameter would make the pair ambiguous.
+    if not re.search(r"\bconst [\w:<>, ]+ thread& \w+\(", code):
+        code = CONST_REF.sub(r"\1 ", code)
     code = re.sub(r"(?<=[\w>])(&&?)\.\.\.", r" thread\1...", code)  # parameter packs: T&... / T&&...
     code = PTR.sub(" __WPM_AS__*" if name in MATH_HEADERS else " device*", code)
+    if name in MATH_HEADERS:  # `T& x = *ptr;` refers to whatever the pointer does
+        code = re.sub(r"(\w+) thread& (\w+) = \*(\w+);", r"\1 __WPM_AS__& \2 = *\3;", code)
+    if name == "bvh.h":
+        # bvh_stack_t is the CUDA shared-memory traversal stack (BVH_SHARED_STACK is 0 off CUDA, where
+        # queries use a local int stack[]); it only has to compile, so point it at thread memory
+        code = code.replace("int device* ptr;", "int thread* ptr;")
     # wp::str holds string literals, which Metal places in the constant address space
     code = code.replace("typedef const char device* str;", "typedef const constant char* str;")
     if name == "svd.h":
@@ -93,11 +107,51 @@ def resolve_address_spaces(chunk: str, code: str) -> str:
     return chunk.replace("__WPM_AS__", "thread")
 
 
+DECL_NAME = re.compile(r"([A-Za-z_]\w*)\s*\(")
+KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "static_assert", "decltype", "alignas", "defined"}
+
+
+def _decl_name(code: str) -> str | None:
+    sig = code.split("{", 1)[0]
+    for m in DECL_NAME.finditer(sig):
+        if m.group(1) not in KEYWORDS and not m.group(1).isupper():
+            return m.group(1)
+    return None
+
+
+def _drop_dangling(kept: list[tuple[str, str]], dropped_names: set[str], stats) -> list[str]:
+    """Drop kept declarations that call a function none of whose definitions survived (e.g. a
+    hand-written adjoint with goto), repeating until nothing changes. Template bodies would only
+    fail on instantiation, but they are dropped too so the header stays self-consistent."""
+    while True:
+        defined = {_decl_name(code) for _, code in kept}
+        # adjoint helpers are overloaded per arity, so one dropped overload already leaves callers dangling
+        missing = (dropped_names - defined) | {n for n in dropped_names if n and n.startswith("adj_")}
+        if not missing:
+            break
+        pat = re.compile(r"\b(" + "|".join(sorted(map(re.escape, missing))) + r")\s*\(")
+        nxt, changed = [], False
+        for c, code in kept:
+            m = pat.search(code) if code else None
+            if m and (_decl_name(code) != m.group(1) or m.group(1).startswith("adj_")) and code.count(m.group(1)) > 1 - (_decl_name(code) != m.group(1)):
+                stats["dropped"] += 1
+                DROPPED.append((f"calls dropped {m.group(1)}", c.strip().splitlines()[0][:160]))
+                dropped_names.add(_decl_name(code))
+                changed = True
+                continue
+            nxt.append((c, code))
+        kept = nxt
+        if not changed:
+            break
+    return [c for c, _ in kept]
+
+
 def filter_chunks(text: str, stats) -> str:
     out = []
+    dropped_names: set[str] = set()
     for c in chunks(text):
         if c.lstrip().startswith("#") or re.match(r"\s*(namespace\s+\w+\s*\{|\}\s*//)", c):
-            out.append(c); continue
+            out.append((c, "")); continue
         code = COMMENT.sub("", c)
         m = DROP.search(code)
         if not m and FP64.search(code.split("{", 1)[0]):
@@ -111,9 +165,12 @@ def filter_chunks(text: str, stats) -> str:
             stats["dropped"] += 1
             sig = next((l.strip() for l in c.splitlines() if l.strip() and not l.strip().startswith("//")), "")
             DROPPED.append((m.group(0), sig[:160]))
+            name = _decl_name(code)
+            if name:
+                dropped_names.add(name)
             continue
-        out.append(c)
-    return "\n".join(out).replace("__WPM_AS__", "thread")  # e.g. inside macros
+        out.append((c, COMMENT.sub("", c)))
+    return "\n".join(_drop_dangling(out, dropped_names, stats)).replace("__WPM_AS__", "thread")  # e.g. inside macros
 
 def inline(name: str) -> str:
     if name in seen:

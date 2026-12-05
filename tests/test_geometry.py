@@ -177,3 +177,169 @@ def test_warp_example_dem_kernels():
         return x.numpy()
 
     np.testing.assert_allclose(run("metal", 3, 16), run("cpu", 3, 16), atol=1e-4)
+
+
+# ---------------------------------------------------------------- Mesh / Bvh
+def _sphere_mesh(n_lat=24, n_lon=48):
+    """A closed UV sphere of radius 1 (consistent outward winding)."""
+    verts = [(0.0, 0.0, 1.0)]
+    for i in range(1, n_lat):
+        th = np.pi * i / n_lat
+        for j in range(n_lon):
+            ph = 2 * np.pi * j / n_lon
+            verts.append((np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)))
+    verts.append((0.0, 0.0, -1.0))
+    tris, ring = [], lambda i, j: 1 + (i - 1) * n_lon + (j % n_lon)
+    for j in range(n_lon):
+        tris.append((0, ring(1, j), ring(1, j + 1)))
+    for i in range(1, n_lat - 1):
+        for j in range(n_lon):
+            a, b, c, d = ring(i, j), ring(i, j + 1), ring(i + 1, j), ring(i + 1, j + 1)
+            tris += [(a, c, b), (b, c, d)]
+    last = len(verts) - 1
+    for j in range(n_lon):
+        tris.append((last, ring(n_lat - 1, j + 1), ring(n_lat - 1, j)))
+    return np.array(verts, np.float32), np.array(tris, np.int32).reshape(-1)
+
+
+@wp.kernel
+def mesh_queries(mesh: wp.uint64, q: wp.array(dtype=wp.vec3), dirs: wp.array(dtype=wp.vec3),
+                 closest: wp.array(dtype=wp.vec3), face: wp.array(dtype=int), sign: wp.array(dtype=float),
+                 ray_t: wp.array(dtype=float), ray_face: wp.array(dtype=int), aabb_count: wp.array(dtype=int),
+                 winding: wp.array(dtype=float)):
+    i = wp.tid()
+    p = q[i]
+    r = wp.mesh_query_point_no_sign(mesh, p, 10.0)
+    if r.result:
+        closest[i] = wp.mesh_eval_position(mesh, r.face, r.u, r.v)
+        face[i] = r.face
+    s = wp.mesh_query_point(mesh, p, 10.0)
+    if s.result:
+        sign[i] = s.sign
+    w = wp.mesh_query_point_sign_winding_number(mesh, p, 10.0, 2.0, 0.5)
+    if w.result:
+        winding[i] = w.sign
+    h = wp.mesh_query_ray(mesh, p, dirs[i], 100.0)
+    ray_t[i] = -1.0
+    ray_face[i] = -1
+    if h.result:
+        ray_t[i] = h.t
+        ray_face[i] = h.face
+    c = int(0)
+    fi = int(0)
+    qa = wp.mesh_query_aabb(mesh, p - wp.vec3(0.3), p + wp.vec3(0.3))
+    while wp.mesh_query_aabb_next(qa, fi):
+        c += 1
+    aabb_count[i] = c
+
+
+def _run_mesh_queries(mesh_id, q, dirs, backend):
+    n = len(q)
+    if backend == "cpu":
+        mk = lambda dt: wp.zeros(n, dtype=dt, device="cpu")
+        arrs = [_cpu(q, wp.vec3), _cpu(dirs, wp.vec3), mk(wp.vec3), mk(int), mk(float), mk(float), mk(int), mk(int), mk(float)]
+        wp.launch(mesh_queries, n, [mesh_id, *arrs], device="cpu")
+    else:
+        mk = lambda dt: wm.zeros(n, dt)
+        arrs = [wm.from_numpy(q, wp.vec3), wm.from_numpy(dirs, wp.vec3), mk(wp.vec3), mk(wp.int32), mk(wp.float32),
+                mk(wp.float32), mk(wp.int32), mk(wp.int32), mk(wp.float32)]
+        wm.launch(mesh_queries, n, [mesh_id, *arrs])
+        wm.synchronize()
+    return [a.numpy() for a in arrs[2:]]
+
+
+def test_mesh_queries_match_cpu():
+    verts, idx = _sphere_mesh()
+    n = 4000
+    q = (rng.standard_normal((n, 3)) * 0.9).astype(np.float32)
+    dirs = rng.standard_normal((n, 3)).astype(np.float32)
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    cpu_mesh = wp.Mesh(points=_cpu(verts, wp.vec3), indices=_cpu(idx, wp.int32), support_winding_number=True)
+    m = geometry.Mesh(points=wm.from_numpy(verts, wp.vec3), indices=wm.from_numpy(idx, wp.int32),
+                      support_winding_number=True)
+    c = _run_mesh_queries(cpu_mesh.id, q, dirs, "cpu")
+    g = _run_mesh_queries(m.id, q, dirs, "metal")
+    names = ["closest", "face", "sign", "ray_t", "ray_face", "aabb_count", "winding"]
+    for name, a, b in zip(names, g, c):
+        if name == "face":
+            continue  # closest points on shared edges/vertices tie between faces; distances are checked below
+        if name in ("ray_face", "aabb_count", "sign", "winding"):
+            mism = np.mean(a != b)
+            assert mism < 2e-3, f"{name}: {mism:.4f} of queries differ"  # ties between faces at shared edges
+        elif name == "closest":  # near-ties pick a different but equally close point: compare distances
+            np.testing.assert_allclose(np.linalg.norm(a - q, axis=1), np.linalg.norm(b - q, axis=1), atol=2e-5)
+            assert np.mean(np.abs(a - b).max(1) > 1e-4) < 5e-3
+        else:
+            np.testing.assert_allclose(a, b, atol=1e-4, err_msg=name)
+    inside = np.linalg.norm(q, axis=1) < 0.99
+    assert np.all(g[2][inside] < 0) and np.all(g[2][np.linalg.norm(q, axis=1) > 1.01] > 0)
+
+
+def test_mesh_refit_after_gpu_move():
+    verts, idx = _sphere_mesh(8, 16)
+    pts = wm.from_numpy(verts, wp.vec3)
+    m = geometry.Mesh(points=pts, indices=wm.from_numpy(idx, wp.int32))
+    pts.numpy()[...] = verts * 2.0  # move the surface (host write into shared memory)
+    m.refit()
+    q = np.array([[0.0, 0.0, 0.0]], np.float32)
+    d = np.array([[1.0, 0.0, 0.0]], np.float32)
+    out = _run_mesh_queries(m.id, q, d, "metal")
+    assert abs(out[3][0] - 2.0) < 0.05  # the ray now hits the radius-2 sphere
+
+
+@wp.kernel
+def bvh_queries(bvh: wp.uint64, lo: wp.array(dtype=wp.vec3), hi: wp.array(dtype=wp.vec3),
+                o: wp.array(dtype=wp.vec3), d: wp.array(dtype=wp.vec3),
+                aabb_count: wp.array(dtype=int), ray_count: wp.array(dtype=int)):
+    i = wp.tid()
+    c = int(0)
+    b = int(0)
+    qa = wp.bvh_query_aabb(bvh, lo[i], hi[i])
+    while wp.bvh_query_next(qa, b):
+        c += 1
+    aabb_count[i] = c
+    r = int(0)
+    qr = wp.bvh_query_ray(bvh, o[i], d[i])
+    while wp.bvh_query_next(qr, b):
+        r += 1
+    ray_count[i] = r
+
+
+def test_bvh_queries_match_cpu():
+    nb, nq = 3000, 2000
+    c = rng.random((nb, 3)).astype(np.float32)
+    lowers, uppers = c - 0.02, c + 0.02
+    qlo = rng.random((nq, 3)).astype(np.float32)
+    qhi = qlo + 0.1
+    o = rng.random((nq, 3)).astype(np.float32)
+    d = rng.standard_normal((nq, 3)).astype(np.float32)
+    d /= np.linalg.norm(d, axis=1, keepdims=True)
+
+    cb = wp.Bvh(_cpu(lowers, wp.vec3), _cpu(uppers, wp.vec3))
+    ca, cr = wp.zeros(nq, dtype=int, device="cpu"), wp.zeros(nq, dtype=int, device="cpu")
+    wp.launch(bvh_queries, nq, [cb.id, _cpu(qlo, wp.vec3), _cpu(qhi, wp.vec3), _cpu(o, wp.vec3), _cpu(d, wp.vec3), ca, cr],
+              device="cpu")
+
+    mb = geometry.Bvh(wm.from_numpy(lowers, wp.vec3), wm.from_numpy(uppers, wp.vec3))
+    ga, gr = wm.zeros(nq, wp.int32), wm.zeros(nq, wp.int32)
+    wm.launch(bvh_queries, nq, [mb.id, wm.from_numpy(qlo, wp.vec3), wm.from_numpy(qhi, wp.vec3),
+                                wm.from_numpy(o, wp.vec3), wm.from_numpy(d, wp.vec3), ga, gr])
+    wm.synchronize()
+    np.testing.assert_array_equal(ga.numpy(), ca.numpy())
+    np.testing.assert_array_equal(gr.numpy(), cr.numpy())
+    brute = ((lowers[None] <= qhi[:, None]) & (uppers[None] >= qlo[:, None])).all(-1).sum(1)
+    np.testing.assert_array_equal(ga.numpy(), brute)
+
+
+def test_install_routes_mesh_and_bvh():
+    verts, idx = _sphere_mesh(6, 12)
+    wm.install()
+    try:
+        m = wp.Mesh(points=wm.from_numpy(verts, wp.vec3), indices=wm.from_numpy(idx, wp.int32), device="metal")
+        assert isinstance(m, geometry.Mesh)
+        b = wp.Bvh(wm.from_numpy(verts, wp.vec3), wm.from_numpy(verts + 0.1, wp.vec3), device="metal")
+        assert isinstance(b, geometry.Bvh)
+        cm = wp.Mesh(points=_cpu(verts, wp.vec3), indices=_cpu(idx, wp.int32))
+        assert isinstance(cm, wp.Mesh) and cm.id
+    finally:
+        wm.uninstall()

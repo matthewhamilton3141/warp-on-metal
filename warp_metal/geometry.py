@@ -270,6 +270,14 @@ class HashGrid:
         self._reserve(1)
         self._write_desc(0, 1.0, False)
 
+    @classmethod
+    def from_warp(cls, grid: "wp.HashGrid") -> "HashGrid":
+        """A Metal grid with the same dimensions as a Warp CPU grid (e.g. Newton's model.particle_grid).
+        Its contents are rebuilt by the next build(), which callers do every step."""
+        if grid.dtype not in (None, wp.float32):
+            raise NotImplementedError("only float32 hash grids can move to Metal")
+        return cls(grid._dim_x, grid._dim_y, grid._dim_z)
+
     def _reserve(self, n: int, with_groups: bool = False):
         if n > self.max_points:
             cap = max(n, int(self.max_points * 1.5))
@@ -348,6 +356,220 @@ class HashGrid:
             pass
 
 
+# ---------------------------------------------------------------- Mesh / Bvh
+# Warp builds the BVH on the CPU (its own builder, reading the Metal-backed points directly through
+# unified memory). We mirror the native host struct into a GPU descriptor: user arrays already in Metal
+# memory are referenced in place, Warp's internal arrays (nodes, bounds, solid-angle props) are copied
+# into Metal buffers. Field offsets come from the converted header itself, compiled for Metal, so a
+# layout change in Warp can't silently desync host and device.
+_LAYOUT_FIELDS = {
+    "BVH": ["node_lowers", "node_uppers", "node_parents", "node_counts", "primitive_indices", "max_depth",
+            "max_nodes", "num_nodes", "num_leaf_nodes", "root", "item_lowers", "item_uppers", "item_groups",
+            "num_items", "leaf_size", "constructor_type", "context"],
+    "Mesh": ["points", "velocities", "indices", "lowers", "uppers", "solid_angle_props", "num_points",
+             "num_tris", "bvh", "context", "average_edge_length"],
+}
+_LAYOUT_SIZES = ["BVH", "Mesh", "BVHPackedNodeHalf", "SolidAngleProps", "array_t<wp::vec3>"]
+_layout: dict | None = None
+
+
+def _layout_info() -> dict:
+    """{'BVH': {field: offset, ..., '__size__': n}, 'Mesh': {...}, 'BVHPackedNodeHalf': size, ...}"""
+    global _layout
+    if _layout is not None:
+        return _layout
+    writes, keys = [], []
+    for st, fields in _LAYOUT_FIELDS.items():
+        for f in fields:
+            keys.append((st, f)); writes.append(f"__builtin_offsetof(wp::{st}, {f})")
+    for t in _LAYOUT_SIZES:
+        keys.append((t, "__size__")); writes.append(f"sizeof(wp::{t})")
+    src = HEADER + ("\nkernel void geo_layout(constant ulong& out_addr [[buffer(0)]]) {\n"
+                    "    device int* out = (device int*)out_addr;\n") + "".join(
+        f"    out[{i}] = (int)({w});\n" for i, w in enumerate(writes)) + "}\n"
+    out = runtime.zeros(len(writes), wp.int32)
+    _enqueue(_pso("layout", src, "geo_layout"), struct.pack("<Q", _addr(out)[0]), [_addr(out)[1]], 1, tg=1)
+    runtime.synchronize()
+    vals = runtime._np_view(out).tolist()
+    _layout = {}
+    for (st, f), v in zip(keys, vals):
+        _layout.setdefault(st, {})[f] = v
+    return _layout
+
+
+def _u64(raw, off) -> int:
+    return struct.unpack_from("<Q", raw, off)[0]
+
+
+def _i32(raw, off) -> int:
+    return struct.unpack_from("<i", raw, off)[0]
+
+
+class _Mirror:
+    """Copies of Warp-internal host arrays in Metal memory, keyed by field, reused across refits."""
+
+    def __init__(self):
+        self.arrays: dict[str, wp.array] = {}
+
+    def gpu(self, key: str, ptr: int, nbytes: int) -> int:
+        if not ptr:
+            return 0
+        hit = runtime._lookup(ptr)
+        if hit is not None:  # already Metal memory (a user array): reference in place
+            self.arrays.pop(key, None)
+            self.arrays["ref:" + key] = hit[1]
+            return hit[0]
+        a = self.arrays.get(key)
+        if a is None or a.shape[0] < nbytes:
+            a = runtime.empty(max(nbytes, 4), wp.uint8)
+            self.arrays[key] = a
+        ctypes.memmove(a.ptr, ptr, nbytes)
+        return _addr(a)[0]
+
+    def buffers(self):
+        return [v if not isinstance(v, wp.array) else _addr(v)[1] for v in self.arrays.values()]
+
+
+def _mirror_bvh(raw: bytearray, base: int, L: dict, m: _Mirror, prefix: str):
+    """Rewrite the BVH embedded at `base` in `raw` (host bytes) to GPU addresses."""
+    B = L["BVH"]
+    node = L["BVHPackedNodeHalf"]["__size__"]
+    max_nodes, num_items = _i32(raw, base + B["max_nodes"]), _i32(raw, base + B["num_items"])
+    sizes = {"node_lowers": node * max_nodes, "node_uppers": node * max_nodes, "node_parents": 4 * max_nodes,
+             "node_counts": 4 * max_nodes, "primitive_indices": 4 * num_items, "root": 4,
+             "item_lowers": 12 * num_items, "item_uppers": 12 * num_items, "item_groups": 4 * num_items}
+    for f, nbytes in sizes.items():
+        struct.pack_into("<Q", raw, base + B[f], m.gpu(prefix + f, _u64(raw, base + B[f]), nbytes))
+    struct.pack_into("<Q", raw, base + B["context"], 0)
+
+
+class _Geometry:
+    """Shared plumbing: a descriptor buffer whose GPU address is the kernel-facing id."""
+
+    def _publish(self, raw: bytes):
+        if self._desc is None or self._desc.shape[0] < len(raw):
+            self._desc = runtime.zeros(len(raw) // 4, wp.int32)
+            if getattr(self, "id", None):
+                runtime.unregister_handle(self.id)
+            self.id = _addr(self._desc)[0]
+        if not runtime._gpu_fill(self._desc, bytes(raw)):  # stream-ordered, like the hash grid's
+            raise RuntimeError("could not enqueue descriptor write")
+        runtime.register_handle(self.id, [_addr(self._desc)[1], *self._mirror.buffers(), *self._extra_buffers()])
+
+    def _extra_buffers(self):
+        return []
+
+    def __del__(self):
+        try:
+            runtime.unregister_handle(self.id)
+        except Exception:
+            pass
+
+
+def _metal(a):
+    """`a` itself if it is Metal-backed, else a Metal copy (Warp's CPU builder reads it through unified memory)."""
+    if a is None or runtime.is_metal_array(a):
+        return a
+    return runtime.clone(a)
+
+
+class Mesh(_Geometry):
+    """Metal counterpart of wp.Mesh (same constructor); `.id` is the GPU address of a wp::Mesh."""
+
+    def __init__(self, points, indices, velocities=None, support_winding_number=False, bvh_constructor=None,
+                 groups=None, bvh_leaf_size=None, device=None, **kwargs):
+        self.points, self.indices, self.velocities = _metal(points), _metal(indices), _metal(velocities)
+        self.groups = _metal(groups)
+        kw = dict(kwargs)
+        if bvh_constructor is not None:
+            kw["bvh_constructor"] = bvh_constructor
+        if bvh_leaf_size is not None:
+            kw["bvh_leaf_size"] = bvh_leaf_size
+        if self.groups is not None:
+            kw["groups"] = self.groups
+        runtime.synchronize()  # Warp's CPU builder reads points written by earlier GPU launches
+        self._host = wp.Mesh(points=self.points, indices=self.indices, velocities=self.velocities,
+                             support_winding_number=support_winding_number, **kw)
+        self.device = "metal"
+        self._mirror, self._desc, self.id = _Mirror(), None, 0
+        self._support_winding_number = support_winding_number
+        self._upload()
+
+    @classmethod
+    def from_warp(cls, mesh: "wp.Mesh") -> "Mesh":
+        """Mirror an existing Warp CPU mesh whose arrays are Metal-backed (no rebuild)."""
+        self = cls.__new__(cls)
+        self.points, self.indices, self.velocities = mesh.points, mesh.indices, mesh.velocities
+        self.groups = None
+        self._host, self.device = mesh, "metal"
+        self._mirror, self._desc, self.id = _Mirror(), None, 0
+        self._upload()
+        return self
+
+    def _extra_buffers(self):
+        return [_addr(a)[1] for a in (self.points, self.indices, self.velocities) if a is not None and a.ptr]
+
+    def _upload(self):
+        L = _layout_info()
+        M = L["Mesh"]
+        raw = bytearray(ctypes.string_at(self._host.id, M["__size__"] if "__size__" in M else L["Mesh"]["__size__"]))
+        num_tris = _i32(raw, M["num_tris"])
+        at = L["array_t<wp::vec3>"]["__size__"]
+        for f in ("points", "velocities", "indices"):  # array_t: data, grad pointers first
+            for off in (0, 8):
+                ptr = _u64(raw, M[f] + off)
+                if ptr:
+                    hit = runtime._lookup(ptr)
+                    if hit is None:
+                        raise ValueError(f"mesh {f} must be Metal-backed")
+                    struct.pack_into("<Q", raw, M[f] + off, hit[0])
+        assert at > 16
+        m = self._mirror
+        struct.pack_into("<Q", raw, M["lowers"], m.gpu("lowers", _u64(raw, M["lowers"]), 12 * num_tris))
+        struct.pack_into("<Q", raw, M["uppers"], m.gpu("uppers", _u64(raw, M["uppers"]), 12 * num_tris))
+        sap = L["SolidAngleProps"]["__size__"] * max(2 * num_tris - 1, 0)
+        struct.pack_into("<Q", raw, M["solid_angle_props"], m.gpu("sap", _u64(raw, M["solid_angle_props"]), sap))
+        _mirror_bvh(raw, M["bvh"], L, m, "bvh.")
+        struct.pack_into("<Q", raw, M["context"], 0)
+        self._publish(raw)
+
+    def refit(self):
+        """Refit after the points moved (Warp's CPU refit over the shared points, then re-mirror)."""
+        runtime.synchronize()
+        self._host.refit()
+        self._upload()
+
+
+class Bvh(_Geometry):
+    """Metal counterpart of wp.Bvh (same constructor); `.id` is the GPU address of a wp::BVH."""
+
+    def __init__(self, lowers, uppers, constructor=None, groups=None, leaf_size=None, device=None, **kwargs):
+        self.lowers, self.uppers, self.groups = _metal(lowers), _metal(uppers), _metal(groups)
+        kw = dict(kwargs)
+        if constructor is not None:
+            kw["constructor"] = constructor
+        if groups is not None:
+            kw["groups"] = self.groups
+        if leaf_size is not None:
+            kw["leaf_size"] = leaf_size
+        runtime.synchronize()
+        self._host = wp.Bvh(self.lowers, self.uppers, **kw)
+        self.device = "metal"
+        self._mirror, self._desc, self.id = _Mirror(), None, 0
+        self._upload()
+
+    def _upload(self):
+        L = _layout_info()
+        raw = bytearray(ctypes.string_at(self._host.id, L["BVH"]["__size__"]))
+        _mirror_bvh(raw, 0, L, self._mirror, "")
+        self._publish(raw)
+
+    def refit(self):
+        runtime.synchronize()
+        self._host.refit()
+        self._upload()
+
+
 # ---------------------------------------------------------------- install() integration
 def _install(patch):
     """Make wp.HashGrid(..., device="metal") return a Metal HashGrid (called by runtime.install())."""
@@ -363,3 +585,18 @@ def _install(patch):
 
     _HashGrid.__name__ = _HashGrid.__qualname__ = "HashGrid"
     patch("HashGrid", _HashGrid)
+
+    for name, metal_cls in (("Mesh", Mesh), ("Bvh", Bvh)):
+        base = getattr(warp, name)
+
+        def make(base=base, metal_cls=metal_cls, name=name):
+            class Routed(base):
+                def __new__(cls, *args, device=None, **kwargs):
+                    if runtime._is_metal(device):
+                        return metal_cls(*args, device=device, **kwargs)
+                    return base.__new__(cls)
+
+            Routed.__name__ = Routed.__qualname__ = name
+            return Routed
+
+        patch(name, make())

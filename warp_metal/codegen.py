@@ -58,6 +58,7 @@ def _rewrite_loops(src: str) -> str:
 
 
 GEN_STRUCT_RE = re.compile(r"^struct (\w+)\n\{(.*?)^\};", re.M | re.S)
+UNINIT_LOCAL_RE = re.compile(r"^(\s+)(?!return\b|const\b|static\b)((?:device |thread )?[\w:]+(?:<[^;=(){}]*>)?\s*\**)\s*((?:var|adj)_\w+);$", re.M)
 FP64_RE = re.compile(r"\bwp::float64\b")
 
 
@@ -118,4 +119,9 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     gen = gen.replace("[&](auto& _e) -> auto& {", "[&](auto device& _e) -> auto device& {")
     gen = GEN_TIGHT_REF_RE.sub(" thread&", gen)
     gen = GEN_STRUCT_PTR_RE.sub(r"(\1 device* p,", gen)
+    # Warp declares every SSA local up front and a branch may leave it unassigned, e.g. `var_165` set
+    # only inside `if (is_box)` yet read by `wp::where(is_box, var_165, ...)`. NVCC tolerates the read;
+    # Metal's optimizer treats it as undefined behaviour and has produced kernels that never finish.
+    # Zero-initialise every declaration.
+    gen = UNINIT_LOCAL_RE.sub(r"\1\2 \3 = {};", gen)
     return head + _rewrite_loops(gen), kernels
