@@ -129,9 +129,12 @@ def pose_at(t: float, delay: float, table: wp.array(dtype=float)):
     p = Pose()
     p.squat = a_dance
     p.tuck = 0.0
-    # raise the roof: hands pump overhead on the beat, alternating, elbows bent
-    p.arm_p = mix(-0.2, -2.25 - 0.35 * wp.sin(beat), e)
-    p.arm_alt = 0.45 * e * wp.sin(beat * 0.5)
+    # raise the roof: hands pump overhead on the beat, alternating, elbows bent. Shoulder pitch stays above
+    # -2.45: its range spans most of a circle, and a fast swing toward -pi overshoots past it, where the
+    # joint angle wraps to +pi and the limit throws the arm sideways
+    e = e * smooth(0.0, 0.6, t)  # ease the dance in from the rest pose
+    p.arm_p = mix(-0.2, -1.9 - 0.3 * wp.sin(beat), e)
+    p.arm_alt = 0.25 * e * wp.sin(beat * 0.5)
     p.arm_r = 0.25 + 0.30 * e
     p.elbow = mix(0.4, 0.9 + 0.5 * wp.sin(beat), e)
     p.waist = 0.45 * e * wp.sin(sway)
@@ -149,7 +152,7 @@ def pose_at(t: float, delay: float, table: wp.array(dtype=float)):
         elif s < C:  # drive up: legs extend, arms swing overhead
             u = smooth(C0, C, s)
             p.squat = mix(1.05, 0.08, u)
-            p.arm_p = mix(0.9, -2.8, u)
+            p.arm_p = mix(0.9, -2.4, u)
             p.elbow = 0.2
             z = stand_height(p.squat, table) + 0.12 * u
         elif s < C + F:  # flight: a ballistic arc and one full turn backwards, tucked in the middle
@@ -159,7 +162,7 @@ def pose_at(t: float, delay: float, table: wp.array(dtype=float)):
             pitch = -2.0 * wp.pi * (u * u * (3.0 - 2.0 * u) * 0.35 + u * 0.65)
             p.tuck = smooth(0.05, 0.30, u) * (1.0 - smooth(0.62, 0.86, u))
             p.squat = 0.15
-            p.arm_p = mix(-2.8, -0.6, smooth(0.0, 0.3, u))
+            p.arm_p = mix(-2.4, -0.6, smooth(0.0, 0.3, u))
             p.arm_p = mix(p.arm_p, -1.5, smooth(0.65, 0.95, u))
             p.arm_r = mix(0.25, 1.2, smooth(0.6, 1.0, u))
             p.elbow = mix(0.2, 1.6, p.tuck)

@@ -16,7 +16,7 @@ Needs `GitPython` and `trimesh` in the venv (Newton downloads the G1 and reads i
   foot contacts. A backflip ripples out from the centre of the crowd every 4 s.
 - **The video:** an aisle shot that pulls back over the crowd (played at simulation speed), the wall-clock race,
   then the third wave from an orbiting wide shot with the numbers over it.
-- **Measured (M4):** 34 ms/frame on the GPU vs 236 ms on Warp CPU, 7.0× in the run that made the video
+- **Measured (M4):** 34 ms/frame on the GPU vs 231 ms on Warp CPU, 6.7× in the run that made the video
   (6.6× to 7.3× across runs: the M4's clocks move with heat).
 - **Accuracy:** GPU and CPU agree to 0.07 mm until the first take-offs. From then on the contacts amplify
   float rounding (GPU atomics sum in a different order) and individual limbs differ by centimetres, sometimes
@@ -24,7 +24,9 @@ Needs `GitPython` and `trimesh` in the venv (Newton downloads the G1 and reads i
   GPU for the same reason: the joint-to-SIMD-lane layout repeats every 16 robots (lcm(30, 32) / 30).
 - **Model settings that mattered:** 0.01 kg m² of armature on every body (the ankle and wrist links have
   ~1e-5, and XPBD blew up), drive damping 100 (at 20 a micron grew to 20 cm in half a second), and joint targets
-  kept 0.15 rad inside every limit (a target at a limit made limit contact a coin flip).
+  kept 0.15 rad inside every limit (a target at a limit made limit contact a coin flip), and shoulder pitch
+  kept above -2.45 rad: its range spans most of a circle, and a fast swing past -pi wraps the joint angle to +pi,
+  where the limit throws the arm sideways.
 - **The renderer:** each G1 body's visual mesh is one wp.Mesh shared by every robot; a ray walks the grid of
   robots and queries each body's mesh in that body's frame.
 

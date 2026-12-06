@@ -31,7 +31,7 @@ wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.Ha
 |---|---:|---:|---:|
 | Newton cloth, 64×32 | 1,178 ms/frame | 33 ms/frame | 35× |
 | Newton quadrupeds, 4,096 robots (53k bodies, 10 substeps) | 251 ms/frame | 47 ms/frame | 5.4× |
-| Unitree G1 humanoids in Newton, 1,024 robots (31k bodies, 8 substeps) | 236 ms/frame | 34 ms/frame | 7.0× |
+| Unitree G1 humanoids in Newton, 1,024 robots (31k bodies, 8 substeps) | 231 ms/frame | 34 ms/frame | 6.7× |
 | Stable fluid, 256×128 (210 launches/frame) | 36 ms/frame | 6.6 ms/frame | 5.5× |
 | Batched 7-joint FK, 16k envs | 1.9 ms | 0.067 ms | 28× |
 | Batched 7-joint FK, 1M envs | 85 ms | 1.27 ms | 67× |
