@@ -7,14 +7,17 @@ importer, XPBD solver, joint drives, collision pipeline and forward kinematics r
 on the GPU, against a CPU copy of the same scene.
 
 ```
-.venv/bin/python demo/humanoids.py       # → demo/out/humanoids.mp4 (21.5 s, ~6 min to make)
+.venv/bin/python demo/humanoids.py       # → demo/out/humanoids.mp4 (23 s, ~7 min to make)
 ```
 Needs `GitPython` and `trimesh` in the venv (Newton downloads the G1 and reads its meshes with them).
 
 - **The performance is scripted.** A Warp kernel moves each robot's pelvis (a kinematic body) along a dance and
   backflip path and sets the joint targets. Newton simulates everything else: the limbs, joint drives and
   foot contacts. A backflip ripples out from the centre of the crowd every 4 s.
-- **Measured (M4):** 32 ms/frame on the GPU vs 222 ms on Warp CPU, 6.8×.
+- **The video:** an aisle shot that pulls back over the crowd (played at simulation speed), the wall-clock race,
+  then the third wave from an orbiting wide shot with the numbers over it.
+- **Measured (M4):** 35 ms/frame on the GPU vs 232 ms on Warp CPU, 6.6× in the run that made the video
+  (6.6× to 7.3× across runs: the M4's clocks move with heat).
 - **Accuracy:** GPU and CPU agree to 0.07 mm until the first take-offs. From then on the contacts amplify
   float rounding (GPU atomics sum in a different order) and individual limbs differ by centimetres, sometimes
   25 cm for a moment, so the end card makes no agreement claim. Robots with identical inputs also differ on the

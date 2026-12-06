@@ -599,6 +599,7 @@ def main():
     ap.add_argument("--cam", default="hero", choices=["hero", "close", "race"], help="camera for --still")
     ap.add_argument("--hero", type=float, default=8.0, help="seconds of the opening shot (played at sim speed)")
     ap.add_argument("--race", type=float, default=10.0, help="seconds of the wall-clock race")
+    ap.add_argument("--ending", type=float, default=5.0, help="seconds of the closing shot (from sim t = 8 s: the third wave)")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--out", default=str(ROOT / "demo" / "out" / "humanoids.mp4"))
     args = ap.parse_args()
@@ -656,7 +657,10 @@ def main():
     n_race = int(args.race * args.fps)
     race_g = [int(np.searchsorted(g_t, k / args.fps, side="right")) for k in range(n_race)]
     race_c = [int(np.searchsorted(c_t, k / args.fps, side="right")) for k in range(n_race)]
-    need = set(hero_idx) | set(race_g) | set(range(len(c_frames)))
+    n_end = int(args.ending * args.fps)
+    end_t0 = 2 * FLIP_PERIOD  # the third backflip wave leaves the centre
+    end_idx = {int(round((end_t0 + k / args.fps) / dt)): k for k in range(n_end)}
+    need = set(hero_idx) | set(race_g) | set(range(len(c_frames))) | set(end_idx)
     frames_dir = pathlib.Path(args.out).with_suffix("")
     if frames_dir.exists():
         shutil.rmtree(frames_dir)
@@ -673,6 +677,13 @@ def main():
             k = hero_idx[i]
             x = _ease(k / max(n_hero - 1, 1))
             rend_full(q, _lerp(close[0], wide[0], x), _lerp(close[1], wide[1], x)).save(frames_dir / f"hero_{k:05d}.png")
+        if i in end_idx:
+            k = end_idx[i]
+            x = k / max(n_end - 1, 1)
+            ang = math.atan2(wide[0][1], wide[0][0]) + 0.28 * x   # a slow orbit around the crowd
+            rad = math.hypot(wide[0][0], wide[0][1]) * (1.0 - 0.08 * x)
+            eye = (rad * math.cos(ang), rad * math.sin(ang), wide[0][2] * (1.0 - 0.15 * x))
+            rend_full(q, eye, wide[1]).save(frames_dir / f"end_{k:05d}.png")
         if i in race_g:
             rend_panel(q, *race_cam).save(frames_dir / f"g_{i:05d}.png")
     print(f"max |pos cpu - pos metal| over {len(c_frames)} common frames: {err:.2e} m")
@@ -707,19 +718,19 @@ def main():
             canvas.paste(img, (x0, 0))
         _text(canvas, (W // 2, H - 40), f"wall clock {k / args.fps:4.1f} s", f_small, 230, "md")
         emit(canvas)
-    card = Image.new("L", (W, H), 8)
-    lines = [(f"{args.robots:,} Unitree G1 humanoids, {gpu.model.body_count:,} rigid bodies", f_big, 255),
-             ("NVIDIA Newton: XPBD solver, joint drives, contacts", f_mid, 200),
-             (f"Apple M4 GPU {ms_g:.0f} ms per frame   vs   Warp CPU {ms_c:.0f} ms ({ms_c / ms_g:.1f}x)", f_mid, 200),
-             ("choreography scripted: pelvis path and joint targets; Newton simulates the bodies", f_small, 150),
-             ("rendered by a ray tracer written in Warp, also on the M4", f_small, 150),
-             ("warp-on-metal", f_big, 255)]
-    y = H // 2 - 230
-    for s, f, c in lines:
-        _text(card, (W // 2, y), s, f, c, "ma")
-        y += 80 if f is f_big else 62 if f is f_mid else 50
-    for _ in range(int(3.5 * args.fps)):
-        emit(card)
+    # closing shot: the crowd mid-wave, the numbers over it, fade to black
+    f_huge = _font(84, True)
+    for k in range(n_end):
+        img = _scrim(Image.open(frames_dir / f"end_{k:05d}.png").convert("L"), top=420, bottom=200, strength=0.85)
+        img = _scrim(img, top=1, bottom=110, strength=0.9)  # a darker band behind the small print
+        a_text = min(1.0, k / (0.5 * args.fps))                      # text fades in over 0.5 s
+        fade = min(1.0, (n_end - 1 - k) / (1.0 * args.fps))          # all fades out over the last 1 s
+        _text(img, (W // 2, 96), f"{ms_c / ms_g:.1f}x faster on a MacBook GPU", f_huge, int(255 * a_text), "ma")
+        _text(img, (W // 2, 206), f"{args.robots:,} humanoids \u00b7 NVIDIA Newton \u00b7 Apple M4", f_mid, int(215 * a_text), "ma")
+        _text(img, (W // 2, 272), "warp-on-metal", f_big, int(255 * a_text), "ma")
+        _text(img, (W // 2, H - 44), "choreography scripted (pelvis path, joint targets); Newton simulates the bodies \u00b7 "
+              "rendered by a ray tracer in Warp, also on the M4", f_small, int(185 * a_text), "md")
+        emit(Image.eval(img, lambda v: int(v * fade)))
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-framerate", str(args.fps), "-i", str(frames_dir / "v_%05d.png"),
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "16", "-movflags", "+faststart", args.out], check=True)
     shutil.rmtree(frames_dir)
