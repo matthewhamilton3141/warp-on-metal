@@ -67,7 +67,7 @@ def stand_height(a: float, table: wp.array(dtype=float)):
     x = wp.clamp(a / 2.2, 0.0, 1.0) * float(n - 1)
     i = wp.min(int(x), n - 2)
     f = x - float(i)
-    return table[i] * (1.0 - f) + table[i + 1] * f
+    return table[i] * (1.0 - f) + table[i + 1] * f - 0.015  # 1.5 cm short of full reach: feet stay pressed down
 
 
 @wp.func
@@ -112,7 +112,7 @@ def pose_at(t: float, delay: float, table: wp.array(dtype=float)):
     C0 = 0.22          # squat down
     C = 0.36           # push off: legs extend, pelvis rises
     F = 0.78           # flight
-    D = C + F + 0.55   # flip done
+    D = C + F + 0.75   # flip done
     v0 = 0.5 * g * F   # take-off speed for an F-second flight
     beat = 2.0 * wp.pi * 2.0 * t   # 2 Hz bounce
     sway = 2.0 * wp.pi * 1.0 * t   # 1 Hz twist
@@ -164,10 +164,12 @@ def pose_at(t: float, delay: float, table: wp.array(dtype=float)):
             p.arm_r = mix(0.25, 1.2, smooth(0.6, 1.0, u))
             p.elbow = mix(0.2, 1.6, p.tuck)
         else:  # land: absorb, stand, arms out
-            u = smooth(C + F, D, s)
-            k = wp.sin(wp.pi * wp.min(u * 1.6, 1.0))
-            p.squat = mix(0.15, a_dance, u) + 0.40 * k
-            z = stand_height(p.squat, table) + 0.12 * (1.0 - smooth(C + F, C + F + 0.05, s))
+            # sink fast, then ease back up slowly: the pelvis is scripted, so if it rose faster than the
+            # legs straighten it would lift the feet off the floor (a hop)
+            u = (s - (C + F)) / (D - (C + F))
+            k = smooth(0.0, 0.15, u) * (1.0 - smooth(0.2, 1.0, u))
+            p.squat = mix(0.15, a_dance, smooth(0.0, 1.0, u)) + 0.45 * k
+            z = stand_height(p.squat, table) + 0.12 * (1.0 - smooth(C + F, C + F + 0.12, s))
             p.arm_p = mix(-1.5, -0.2, u)
             p.arm_r = mix(1.2, 0.25, u)
             p.elbow = 0.4

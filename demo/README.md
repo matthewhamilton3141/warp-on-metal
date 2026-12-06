@@ -16,7 +16,7 @@ Needs `GitPython` and `trimesh` in the venv (Newton downloads the G1 and reads i
   foot contacts. A backflip ripples out from the centre of the crowd every 4 s.
 - **The video:** an aisle shot that pulls back over the crowd (played at simulation speed), the wall-clock race,
   then the third wave from an orbiting wide shot with the numbers over it.
-- **Measured (M4):** 35 ms/frame on the GPU vs 232 ms on Warp CPU, 6.6× in the run that made the video
+- **Measured (M4):** 34 ms/frame on the GPU vs 236 ms on Warp CPU, 7.0× in the run that made the video
   (6.6× to 7.3× across runs: the M4's clocks move with heat).
 - **Accuracy:** GPU and CPU agree to 0.07 mm until the first take-offs. From then on the contacts amplify
   float rounding (GPU atomics sum in a different order) and individual limbs differ by centimetres, sometimes
