@@ -399,22 +399,39 @@ def register_handle(handle: int, buffers) -> None:
 
 def unregister_handle(handle: int) -> None:
     _handle_resources.pop(int(handle), None)
-    _resident_handles.discard(int(handle))
+    _resident_handles.pop(int(handle), None)
 
 
-_resident_handles: set[int] = set()
+# id -> number of keep_resident calls not yet released. Reference-counted because independent owners share
+# geometry (a simulation's collider meshes are also drawn by a renderer): with a plain set, one owner's release
+# dropped the other's registration, and a kernel that then reached the mesh through an id table read
+# non-resident memory and hung the GPU for good (synchronize() never returned).
+_resident_handles: dict[int, int] = {}
 
 
 def keep_resident(*objs) -> None:
     """Keep these geometry objects (or ids) resident for every launch. Needed when kernels receive their
-    ids inside an array (a table of meshes): launches only see ids passed directly as arguments."""
+    ids inside an array (a table of meshes): launches only see ids passed directly as arguments.
+    Reference-counted: each call needs its own release_resident."""
     for o in objs:
-        _resident_handles.add(int(getattr(o, "id", o)))
+        h = int(getattr(o, "id", o))
+        _resident_handles[h] = _resident_handles.get(h, 0) + 1
 
 
 def release_resident(*objs) -> None:
+    """Undo one keep_resident per object. Releasing more often than kept is a no-op."""
     for o in objs:
-        _resident_handles.discard(int(getattr(o, "id", o)))
+        h = int(getattr(o, "id", o))
+        n = _resident_handles.get(h, 0) - 1
+        if n > 0:
+            _resident_handles[h] = n
+        else:
+            _resident_handles.pop(h, None)
+
+
+def resident_count(obj) -> int:
+    """How many keep_resident calls on this object (or id) are outstanding."""
+    return _resident_handles.get(int(getattr(obj, "id", obj)), 0)
 
 
 # ---------------------------------------------------------------- command stream
