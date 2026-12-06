@@ -403,3 +403,56 @@ def test_install_routes_mesh_and_bvh():
         assert isinstance(cm, wp.Mesh) and cm.id
     finally:
         wm.uninstall()
+
+
+@wp.kernel
+def ray_table(meshes: wp.array(dtype=wp.uint64), which: wp.array(dtype=int), o: wp.array(dtype=wp.vec3),
+              d: wp.array(dtype=wp.vec3), t: wp.array(dtype=float)):
+    i = wp.tid()
+    q = wp.mesh_query_ray(meshes[which[i]], o[i], d[i], 100.0)
+    t[i] = wp.where(q.result, q.t, -1.0)
+
+
+@wp.kernel
+def ray_one(mesh: wp.uint64, o: wp.array(dtype=wp.vec3), d: wp.array(dtype=wp.vec3), t: wp.array(dtype=float)):
+    i = wp.tid()
+    q = wp.mesh_query_ray(mesh, o[i], d[i], 100.0)
+    t[i] = wp.where(q.result, q.t, -1.0)
+
+
+def _box_mesh(scale):
+    v = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], np.float32) * scale
+    f = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                  [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]], np.int32).reshape(-1)
+    return v, f
+
+
+def test_mesh_ids_in_an_array_need_keep_resident():
+    """Kernels that find meshes through an array of ids (instanced rendering) can't be seen by argument
+    packing; keep_resident makes their buffers resident for every launch. A wp.uint64 id argument works
+    like an int one."""
+    n = 64
+    o = (rng.random((n, 3)) * 2 - 1).astype(np.float32) * 0.2 + np.array([0, 0, -5], np.float32)
+    d = np.tile(np.array([0, 0, 1], np.float32), (n, 1))
+    which = (np.arange(n) % 2).astype(np.int32)
+    cpu_meshes = [wp.Mesh(wp.array(v, dtype=wp.vec3, device="cpu"), wp.array(f, dtype=int, device="cpu"))
+                  for v, f in (_box_mesh(1.0), _box_mesh(2.0))]
+    tc = wp.zeros(n, dtype=float, device="cpu")
+    wp.launch(ray_table, n, [wp.array(np.array([m.id for m in cpu_meshes], np.uint64), dtype=wp.uint64, device="cpu"),
+                             wp.array(which, dtype=int, device="cpu"), wp.array(o, dtype=wp.vec3, device="cpu"),
+                             wp.array(d, dtype=wp.vec3, device="cpu"), tc], device="cpu")
+    meshes = [geometry.Mesh(wm.from_numpy(v, wp.vec3), wm.from_numpy(f, wp.int32)) for v, f in (_box_mesh(1.0), _box_mesh(2.0))]
+    wm.keep_resident(*meshes)
+    try:
+        tm = wm.zeros(n, wp.float32)
+        wm.launch(ray_table, n, [wm.from_numpy(np.array([m.id for m in meshes], np.uint64), wp.uint64),
+                                 wm.from_numpy(which, wp.int32), wm.from_numpy(o, wp.vec3), wm.from_numpy(d, wp.vec3), tm])
+        wm.synchronize()
+        np.testing.assert_allclose(tm.numpy(), tc.numpy(), atol=1e-5)
+        assert (tm.numpy() > 0).all()
+    finally:
+        wm.runtime.release_resident(*meshes)
+    t1 = wm.zeros(n, wp.float32)
+    wm.launch(ray_one, n, [wp.uint64(meshes[1].id), wm.from_numpy(o, wp.vec3), wm.from_numpy(d, wp.vec3), t1])
+    wm.synchronize()
+    np.testing.assert_allclose(t1.numpy(), -2.0 - o[:, 2], atol=1e-4)  # up +z from z0 to the box face at z = -2

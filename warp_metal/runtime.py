@@ -46,6 +46,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import hashlib
+import os
 import re
 import struct
 
@@ -216,6 +217,14 @@ class _Pipe:
         self.fx_bytes = fx_bytes  # device scratch per thread for in-kernel wp.zeros/wp.empty arrays (codegen)
 
 
+def _compile_options():
+    """WARP_METAL_FAST_MATH=0 compiles kernels with Metal's precise math (default: Metal's fast math)."""
+    opts = Metal.MTLCompileOptions.new()
+    if os.environ.get("WARP_METAL_FAST_MATH", "1") == "0":
+        opts.setFastMathEnabled_(False)
+    return opts
+
+
 def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
     """Forward pipelines come from a forward-only build of the kernel; the backward pipeline from a
     second build with enable_backward, made on the first adjoint launch. Non-tile kernels don't depend
@@ -233,7 +242,7 @@ def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
     digest = hashlib.sha1(msl.encode()).hexdigest()
     lib = _libraries.get(digest)
     if lib is None:
-        lib, err = dev.newLibraryWithSource_options_error_(msl, Metal.MTLCompileOptions.new(), None)
+        lib, err = dev.newLibraryWithSource_options_error_(msl, _compile_options(), None)
         if lib is None:
             raise RuntimeError(f"MSL compile failed for kernel {kernel.key!r}:\n{err.localizedDescription()}")
         _libraries[digest] = lib
@@ -390,6 +399,22 @@ def register_handle(handle: int, buffers) -> None:
 
 def unregister_handle(handle: int) -> None:
     _handle_resources.pop(int(handle), None)
+    _resident_handles.discard(int(handle))
+
+
+_resident_handles: set[int] = set()
+
+
+def keep_resident(*objs) -> None:
+    """Keep these geometry objects (or ids) resident for every launch. Needed when kernels receive their
+    ids inside an array (a table of meshes): launches only see ids passed directly as arguments."""
+    for o in objs:
+        _resident_handles.add(int(getattr(o, "id", o)))
+
+
+def release_resident(*objs) -> None:
+    for o in objs:
+        _resident_handles.discard(int(getattr(o, "id", o)))
 
 
 # ---------------------------------------------------------------- command stream
@@ -524,7 +549,12 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256, adj_inputs=(), adj
             b = bytes(_patch(pack_arg(kernel, arg.type, arg.label, v, "cpu", adj), used))
         raw[off:off + size] = b
     if _handle_resources:
+        for h in _resident_handles:
+            for buf in _handle_resources.get(h, ()):
+                used[id(buf)] = buf
         for v in args:
+            if type(v) is not int and type(v) is wp.uint64:
+                v = int(v.value)
             if type(v) is int:
                 bufs = _handle_resources.get(v)
                 if bufs:

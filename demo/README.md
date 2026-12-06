@@ -1,5 +1,30 @@
 # Demos
 
+## 1,024 Unitree G1 humanoids dancing and backflipping in Newton, on the M4 GPU
+
+`demo/humanoids.py` loads the Unitree G1 from Newton's asset library and replicates it 1,024 times. Newton's
+importer, XPBD solver, joint drives, collision pipeline and forward kinematics run unmodified, with every kernel
+on the GPU, against a CPU copy of the same scene.
+
+```
+.venv/bin/python demo/humanoids.py       # → demo/out/humanoids.mp4 (21.5 s, ~6 min to make)
+```
+Needs `GitPython` and `trimesh` in the venv (Newton downloads the G1 and reads its meshes with them).
+
+- **The performance is scripted.** A Warp kernel moves each robot's pelvis (a kinematic body) along a dance and
+  backflip path and sets the joint targets. Newton simulates everything else: the limbs, joint drives and
+  foot contacts. A backflip ripples out from the centre of the crowd every 4 s.
+- **Measured (M4):** 32 ms/frame on the GPU vs 222 ms on Warp CPU, 6.8×.
+- **Accuracy:** GPU and CPU agree to 0.07 mm until the first take-offs. From then on the contacts amplify
+  float rounding (GPU atomics sum in a different order) and individual limbs differ by centimetres, sometimes
+  25 cm for a moment, so the end card makes no agreement claim. Robots with identical inputs also differ on the
+  GPU for the same reason: the joint-to-SIMD-lane layout repeats every 16 robots (lcm(30, 32) / 30).
+- **Model settings that mattered:** 0.01 kg m² of armature on every body (the ankle and wrist links have
+  ~1e-5, and XPBD blew up), drive damping 100 (at 20 a micron grew to 20 cm in half a second), and joint targets
+  kept 0.15 rad inside every limit (a target at a limit made limit contact a coin flip).
+- **The renderer:** each G1 body's visual mesh is one wp.Mesh shared by every robot; a ray walks the grid of
+  robots and queries each body's mesh in that body's frame.
+
 ## 4,096 robots: Newton's quadruped example on the M4 GPU
 
 `demo/robots.py` builds **Newton's `basic_urdf` example** (XPBD solver, joints, contacts, the full collision
