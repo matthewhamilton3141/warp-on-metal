@@ -14,15 +14,15 @@ wm.synchronize()
 wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.HashGrid / wp.Mesh with device="metal"
 ```
 
-## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 147 tests)
+## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 151 tests)
 
 | Area | Status |
 |---|---|
-| **Kernel language** | scalar/vec/mat/quat/transform/spatial math, control flow, `@wp.func`, structs (incl. array fields), 1–4D launches and arrays, views, rand/noise, atomics, `svd3`/`eig3` |
+| **Kernel language** | scalar/vec/mat/quat/transform/spatial math, control flow, `@wp.func`, structs (incl. array fields), 1–4D launches and arrays, views, in-kernel arrays (`wp.zeros`/`wp.empty` inside kernels and functions), rand/noise, atomics, `svd3`/`eig3` |
 | **Reverse mode** | backward kernels, `wp.Tape` record / `backward()` / `zero()`. Gradients match CPU to ~1e-6 (FK, particle rollouts, atomics, early returns, structs). Warp's differentiable fluid example optimises with the same losses as CPU |
 | **Tiles** | load/store, elementwise and `tile_map`, reductions, scans, transpose/broadcast/view/reshape, atomics, `tile_matmul`, Cholesky, FFT, sort. Warp's CUDA-only `tile_nbody` and `tile_stream_compaction` examples run unmodified |
 | **Geometry** | `wp.HashGrid` (GPU build: radix sort, O(points)), `wp.Mesh` and `wp.Bvh` (built and refit by Warp on the CPU, then mirrored to the GPU): point, ray and AABB queries. Warp's SPH and DEM example kernels run unmodified |
-| **Real code** | Newton's cloth example runs unmodified with every kernel on the GPU. Warp's stable-fluid example runs unmodified |
+| **Real code** | Newton's cloth example and its rigid-body quadruped example (XPBD joints and contacts, the full collision pipeline with GJK/MPR narrow phase) run unmodified with every kernel on the GPU. Warp's stable-fluid example runs unmodified |
 | **Not supported** | fp64 data (Apple GPUs have none; fp64 locals run as fp32 with a warning), fp16/bf16 tiles, volumes, tile mesh/BVH queries, streams and graph capture |
 
 ## Speed (M4, 10-core GPU)
@@ -30,6 +30,7 @@ wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.Ha
 | Workload | Warp CPU | Metal | Speedup |
 |---|---:|---:|---:|
 | Newton cloth, 64×32 | 1,178 ms/frame | 33 ms/frame | 35× |
+| Newton quadrupeds, 4,096 robots (53k bodies, 10 substeps) | 251 ms/frame | 47 ms/frame | 5.4× |
 | Stable fluid, 256×128 (210 launches/frame) | 36 ms/frame | 6.6 ms/frame | 5.5× |
 | Batched 7-joint FK, 16k envs | 1.9 ms | 0.067 ms | 28× |
 | Batched 7-joint FK, 1M envs | 85 ms | 1.27 ms | 67× |
@@ -67,7 +68,7 @@ Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
 | `warp_metal/metal_atomics.h` | Metal implementations of Warp's scalar atomics |
 | `tests/` | pytest; every kernel checked against Warp's CPU backend |
 | `bench/` | launch overhead, batched FK, tile matmul |
-| `demo/` | Newton cloth and stable fluid, CPU vs GPU side by side → `demo/out/*.mp4` |
+| `demo/` | Newton robots and cloth, stable fluid: CPU vs GPU side by side → `demo/out/*.mp4`. `newton_metal.py` moves a Newton scene into Metal memory and routes its launches |
 | `spike/` | the first proof of concept (`spike/NOTES.md`) |
 | `RESEARCH.md` | CUDA → Metal research notes |
 

@@ -40,9 +40,9 @@ import re
 from . import headers
 
 NATIVE = headers.NATIVE
-# tuple.h: multi-dim tile offsets are wp::tuple_t (not in the core header set yet)
+# (tuple.h, for multi-dim tile offsets, is in the core header set)
 # tile_radix_sort.h is left out: its CPU path sorts with malloc'd buffers and 64K-entry tables.
-TILE_FILES = ["tuple.h", "tile.h", "tile_fft.h", "tile_matmul.h", "tile_solve.h", "tile_cholesky.h", "tile_lu.h", "tile_ldlt.h",
+TILE_FILES = ["tile.h", "tile_fft.h", "tile_matmul.h", "tile_solve.h", "tile_cholesky.h", "tile_lu.h", "tile_ldlt.h",
               "tile_reduce.h", "tile_scan.h"]
 ARENA_SLOT_BYTES = 4
 

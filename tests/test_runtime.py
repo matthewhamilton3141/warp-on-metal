@@ -389,3 +389,68 @@ def test_fill_vector_and_view_fallback():
     i = wm.zeros(7, wp.int32)
     i.fill_(-3)
     assert i.numpy().tolist() == [-3] * 7
+
+
+# ---------------------------------------------------------------- in-kernel arrays (wp.zeros in kernels / funcs)
+@wp.func
+def _fx_push(buf: wp.array(dtype=wp.vec2), n: int, p: wp.vec2):
+    buf[n] = p
+    return n + 1
+
+
+@wp.func
+def _fx_sum_copy(b: wp.fixedarray(shape=(6,), dtype=wp.vec2)):
+    # writes through a fixedarray parameter reach the caller's array, as on Warp's CPU backend
+    s = float(0.0)
+    for i in range(6):
+        s += b[i][0]
+        b[i] = wp.vec2(-100.0, -100.0)
+    return s
+
+
+@wp.func
+def _fx_clip(seed: float):
+    b = wp.zeros(shape=(10,), dtype=wp.vec2f)
+    a = wp.array(ptr=b.ptr + wp.uint64(5 * 8), shape=(5,), dtype=wp.vec2f)  # aliases b[5:], as Newton's clipper does
+    n = int(0)
+    for i in range(4):
+        n = _fx_push(b, n, wp.vec2(seed + float(i), 1.0))
+    a[0] = wp.vec2(7.0, seed)
+    s = float(0.0)
+    for i in range(n):
+        s += b[i][0]
+    m = wp.empty(shape=(2, 3), dtype=float)  # 2-D, uninitialised: write before reading
+    for i in range(2):
+        for j in range(3):
+            m[i, j] = float(i * 3 + j) * seed
+    return s + b[5][0] + b[5][1] + m[1, 2]
+
+
+@wp.kernel
+def fixed_arrays(out: wp.array(dtype=float)):
+    i = wp.tid()
+    out[i] = _fx_clip(float(i))
+    c = wp.zeros(shape=(6,), dtype=wp.vec2)
+    for k in range(6):
+        c[k] = wp.vec2(float(k), 0.0)
+    out[i] += _fx_sum_copy(c) + c[5][0]  # the callee overwrote c: - 100
+
+
+def test_in_kernel_arrays_match_cpu():
+    n = 300
+    oc = wp.zeros(n, dtype=float, device="cpu")
+    wp.launch(fixed_arrays, n, [oc], device="cpu")
+    om = wm.zeros(n, float)
+    wm.launch(fixed_arrays, n, [om])
+    wm.synchronize()
+    np.testing.assert_allclose(om.numpy(), oc.numpy())
+
+
+def test_gpu_copy_is_stream_ordered():
+    a, b = wm.zeros(1000, float), wm.zeros(1000, float)
+    wm.launch(add_one, 1000, [a])
+    wm.copy(b, a)          # GPU copy, after add_one
+    wm.launch(add_one, 1000, [a])
+    wm.synchronize()
+    np.testing.assert_array_equal(b.numpy(), 1.0)
+    np.testing.assert_array_equal(a.numpy(), 2.0)

@@ -169,7 +169,10 @@ def clone(src, dtype=None, requires_grad=None) -> wp.array:
 
 
 def copy(dest: wp.array, src) -> None:
-    """Copy src (wp.array or numpy) into dest elementwise. Synchronizes first."""
+    """Copy src (wp.array or numpy) into dest elementwise. Between contiguous Metal arrays of the same
+    size this is a GPU copy, ordered after earlier launches (async); otherwise it synchronizes first."""
+    if isinstance(src, wp.array) and _gpu_copy(dest, src):
+        return
     synchronize()
     data = src.numpy() if isinstance(src, wp.array) else np.asarray(src)
     view = _np_view(dest)
@@ -206,10 +209,11 @@ class _Pipe:
     """A compiled kernel. Tile kernels are compiled per block_dim (WP_TILE_BLOCK_DIM is baked into the
     module) and carry the threadgroup arena size their launches must set."""
 
-    __slots__ = ("pso", "msl", "tiled", "arena")
+    __slots__ = ("pso", "msl", "tiled", "arena", "fx_bytes")
 
-    def __init__(self, pso, msl, tiled, arena):
+    def __init__(self, pso, msl, tiled, arena, fx_bytes=0):
         self.pso, self.msl, self.tiled, self.arena = pso, msl, tiled, arena
+        self.fx_bytes = fx_bytes  # device scratch per thread for in-kernel wp.zeros/wp.empty arrays (codegen)
 
 
 def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
@@ -251,7 +255,8 @@ def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
         if block_dim > int(pso.maxTotalThreadsPerThreadgroup()):
             raise RuntimeError(f"kernel {kernel.key!r}: block_dim={block_dim} exceeds this pipeline's limit of "
                                f"{pso.maxTotalThreadsPerThreadgroup()} threads per threadgroup")
-    pipe = _Pipe(pso, msl, tiled, arena)
+    fx = re.search(r"// wpm-fixed-bytes-per-thread: (\d+)", msl)
+    pipe = _Pipe(pso, msl, tiled, arena, int(fx.group(1)) if fx else 0)
     _pipelines[(id(kernel), adjoint, block_dim if tiled else None)] = (kernel, pipe)
     return pipe
 
@@ -545,6 +550,8 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256, adj_inputs=(), adj
             enc.useResource_usage_(buf, _RW)
             s.resident.add(key)
             s.keep.append(buf)
+    if pipe.fx_bytes:
+        enc.setBuffer_offset_atIndex_(_fixed_scratch(s, n * pipe.fx_bytes), 0, 1)
     if pipe.tiled:
         # tile kernels cooperate across exactly block_dim threads, with the shared arena at threadgroup 0
         if n % block_dim:
@@ -560,6 +567,21 @@ def launch(kernel, dim, inputs=(), outputs=(), block_dim=256, adj_inputs=(), adj
     s.dispatches += 1
     if s.dispatches >= AUTO_FLUSH_DISPATCHES:
         s.flush()
+
+
+_scratch = [None]
+
+
+def _fixed_scratch(s, nbytes: int):
+    """The device buffer that backs in-kernel fixed arrays (codegen.FIXED_MARK), grown as needed.
+    Launches on the stream are ordered by barriers, so one buffer serves them all."""
+    buf = _scratch[0]
+    if buf is None or buf.length() < nbytes:
+        if buf is not None:
+            s.keep.append(buf)  # an in-flight dispatch may still use it
+        buf = dev.newBufferWithLength_options_(max(nbytes, 1 << 20), Metal.MTLResourceStorageModePrivate)
+        _scratch[0] = buf
+    return buf
 
 
 def _forward_slots(kernel):
@@ -590,18 +612,63 @@ kernel void wm_fill(device uint* dst [[buffer(0)]], constant uint* pattern [[buf
                     constant uint2& nk [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < nk.x) dst[i] = pattern[i % nk.y];
 }
+kernel void wm_copy(device uint* dst [[buffer(0)]], device const uint* src [[buffer(1)]],
+                    constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) dst[i] = src[i];
+}
 """
 _fill_pso = None
+_copy_pso = None
 
 
 def _fill_pipeline():
-    global _fill_pso
+    global _fill_pso, _copy_pso
     if _fill_pso is None:
         lib, err = dev.newLibraryWithSource_options_error_(_FILL_SRC, Metal.MTLCompileOptions.new(), None)
         if lib is None:
             raise RuntimeError(str(err.localizedDescription()))
         _fill_pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_("wm_fill"), None)
+        _copy_pso, err = dev.newComputePipelineStateWithFunction_error_(lib.newFunctionWithName_("wm_copy"), None)
     return _fill_pso
+
+
+def _buffer_at(ptr: int):
+    """(MTLBuffer, byte offset) of a CPU pointer inside a live Metal allocation, else None."""
+    if _lookup(ptr) is None:
+        return None
+    i = bisect.bisect_right(_bases, ptr) - 1
+    return _allocs[_bases[i]][1], ptr - _bases[i]
+
+
+def _gpu_copy(dest: wp.array, src: wp.array) -> bool:
+    """Enqueue dest <- src for contiguous Metal arrays of equal byte size. False if not possible."""
+    if dest.ptr is None or src.ptr is None or not (dest.is_contiguous and src.is_contiguous):
+        return False
+    nbytes = dest.size * type_size_in_bytes(dest.dtype)
+    if nbytes != src.size * type_size_in_bytes(src.dtype) or nbytes % 4 or dest.ptr % 4 or src.ptr % 4:
+        return False
+    if nbytes == 0:
+        return True
+    d, sr = _buffer_at(dest.ptr), _buffer_at(src.ptr)
+    if d is None or sr is None:
+        return False
+    _fill_pipeline()
+    pso, n_words = _copy_pso, nbytes // 4
+    s = _stream
+    enc = s.encoder()
+    if s.dispatches:
+        enc.memoryBarrierWithScope_(Metal.MTLBarrierScopeBuffers)
+    enc.setComputePipelineState_(pso)
+    s.last_pso = pso
+    enc.setBuffer_offset_atIndex_(d[0], d[1], 0)
+    enc.setBuffer_offset_atIndex_(sr[0], sr[1], 1)
+    enc.setBytes_length_atIndex_(struct.pack("<I", n_words), 4, 2)
+    s.keep.extend((d[0], sr[0]))
+    enc.dispatchThreads_threadsPerThreadgroup_((n_words, 1, 1), (min(256, n_words), 1, 1))
+    s.dispatches += 1
+    if s.dispatches >= AUTO_FLUSH_DISPATCHES:
+        s.flush()
+    return True
 
 
 def _gpu_fill(arr: wp.array, pattern: bytes) -> bool:

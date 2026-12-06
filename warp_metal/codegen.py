@@ -55,7 +55,10 @@ GEN_STRUCT_PTR_RE = re.compile(r"\((\w+)\* p,")
 
 GEN_REF_RE = re.compile(r"^(\s+[\w:<>, ]+?) & (\w+[,)])", re.M)     # generated `T & adj_x,` params
 LOOP_START_RE = re.compile(r"^(\s*)start_(\w+):;", re.M)
-ASSIGN_THREAD_PTR_RE = re.compile(r"^\s+(var_\w+) = &\(*var_", re.M)  # `&(var_x.f)`, `&((var_p).f)`
+# `&(var_x.f)`, `&((var_p).f)`, and `(wp::uint64*)&(var_a.data)` (an array's .ptr)
+ASSIGN_THREAD_PTR_RE = re.compile(r"^\s+(var_\w+) = (?:\([\w:]+\*\))?&\(*var_", re.M)
+DERIVED_PTR_RE = re.compile(r"^\s+(var_\w+) = wp::indexref\((var_\w+),", re.M)
+CAST_ADDR_OF_LOCAL_RE = re.compile(r"(?<=\s=\s)\(([\w:]+)\*\)&\((?=var_)")
 
 
 def _rewrite_loops(src: str) -> str:
@@ -459,9 +462,103 @@ def _check_fp64(src: str, kernels: dict, params_by_kernel: dict) -> bool:
     return bool(FP64_RE.search(src))
 
 
+
+# ---------------------------------------------------------------- in-kernel wp.zeros / wp.empty
+# Warp 1.20 lets kernels and functions make small arrays (`wp.zeros(shape=(10,), dtype=wp.vec2)`), held
+# in a stack buffer: wp::fixedarray_t<Size, T>, an array_t whose data points at its own storage. Code
+# then uses it as any array: passes it to functions taking array_t, and even re-wraps its `.ptr` plus an
+# offset as another array (Newton's polygon clipper). CUDA's generic pointers allow that; Metal's
+# array_t holds a device pointer, which can't address thread memory. So each thread gets a slice of a
+# device scratch buffer and every fixed array is an ordinary array_t into it. Functions take the next
+# free scratch address as a hidden by-value first parameter: a callee's arrays are released on return.
+FIXED_MARK = "// wpm-fixed-bytes-per-thread: "
+FIXED_DECL_RE = re.compile(r"wp::fixedarray_t<(\d+), (.+?)>\s+((?:var|adj)_\w+)\s*(?:\{wp::no_init_t\{\}\}|=\s*\{\}|\{\})?;")
+FIXED_INIT_RE = re.compile(r"^(\s+)((?:var|adj)_\w+) = wp::fixedarray_(zeros|empty)<(\d+), (.+?)>\((.*?)\);$", re.M)
+FIXED_PARAM_RE = re.compile(r"wp::fixedarray_t<(\d+), (.+?)>(\s*&)?\s+((?:var|adj)_\w+)(?=[,)])")
+FN_DEF_RE = re.compile(r"^((?:static|inline|WP_NOINLINE) )*CUDA_CALLABLE [^\n;{]*?\b(\w+)\(", re.M)
+USER_FN_RE = re.compile(r"\w+_\d+")  # Warp's @wp.func overloads: name_0, adj_name_0 (struct helpers have no index)
+_SCALAR_BYTES = {"bool": 1, "int8": 1, "uint8": 1, "int16": 2, "uint16": 2, "float16": 2, "int32": 4, "uint32": 4,
+                 "float32": 4, "int64": 8, "uint64": 8, "float64": 8}
+_SCALAR_T = r"wp::(?:" + "|".join(_SCALAR_BYTES) + r")"
+
+
+def _type_bytes(t: str) -> int:
+    """Byte size of a Warp C++ value type, as Warp's codegen spells it. Raises for anything else."""
+    t = t.strip()
+    m = re.fullmatch(_SCALAR_T, t)
+    if m:
+        return _SCALAR_BYTES[t[4:]]
+    for pat, count in ((r"wp::vec_t<(\d+), (.+)>", lambda g: int(g[0])),
+                       (r"wp::mat_t<(\d+), (\d+), (.+)>", lambda g: int(g[0]) * int(g[1])),
+                       (r"wp::quat_t<(.+)>", lambda g: 4), (r"wp::transform_t<(.+)>", lambda g: 7)):
+        m = re.fullmatch(pat, t)
+        if m:
+            return count(m.groups()) * _type_bytes(m.groups()[-1])
+    raise NotImplementedError(f"in-kernel array of {t}: element type not supported on Metal")
+
+
+def _fixed_arrays(gen: str) -> tuple[str, int]:
+    """Rewrite fixedarray_t locals to scratch-backed array_t (see FIXED_MARK). Returns (code, bytes each
+    thread needs): the sum over every function, a bound on any call chain since Warp has no recursion."""
+    total = 0
+
+    def decl(m):
+        nonlocal total
+        size, t, name = int(m.group(1)), m.group(2), m.group(3)
+        est = (size * _type_bytes(t) + 15) & ~15
+        total += est
+        return f"wp::array_t<{t}> {name} = wp::wpm_fixed<{t}, {size}, {est}>(wpm_fx);"
+
+    gen = FIXED_DECL_RE.sub(decl, gen)
+
+    # A fixedarray parameter: Warp's generated copy keeps the data pointer, so the callee's writes reach
+    # the caller's array (Warp's CPU backend behaves so). An array_t into the caller's scratch does the same.
+    gen = FIXED_PARAM_RE.sub(lambda m: f"wp::array_t<{m.group(2)}>{m.group(3) or ''} {m.group(4)}", gen)
+    gen = FIXED_INIT_RE.sub(lambda m: f"{m.group(1)}wp::wpm_fixed_shape<{m.group(4)}, {'true' if m.group(3) == 'zeros' else 'false'}>"
+                                      f"({m.group(2)}, {m.group(6)});", gen)
+    if "fixedarray_t<" in gen:
+        raise NotImplementedError("fixedarray used as a parameter, return value or struct field: not supported on Metal")
+    names = {m.group(2) for m in FN_DEF_RE.finditer(gen) if USER_FN_RE.fullmatch(m.group(2))}
+    if names:
+        pat = re.compile(r"(?<![\w:.>])(" + "|".join(sorted(map(re.escape, names), key=len, reverse=True)) + r")\(")
+        out = []
+        for line in gen.splitlines(keepends=True):
+            if FN_DEF_RE.match(line):
+                line = pat.sub(r"\1(device uchar* wpm_fx, ", line, count=1)
+            else:
+                line = pat.sub(r"\1(wpm_fx, ", line)
+            out.append(line)
+        gen = "".join(out)
+        gen = re.sub(r"\((device uchar\* )?wpm_fx, (\s*)\)", lambda m: f"({m.group(1) or ''}wpm_fx{m.group(2)})", gen)
+    return gen, total
+
+
+FIXED_HELPERS = """
+namespace wp {
+template <typename T, int Size, int Bytes>
+inline array_t<T> wpm_fixed(device uchar* thread& fx) {
+    static_assert(sizeof(T) * Size <= Bytes, "warp_metal: fixedarray element size estimate is too small");
+    array_t<T> a = array_t<T>((device T*)fx, Size);
+    fx += Bytes;
+    return a;
+}
+template <int Size, bool Zero, typename T>
+inline void wpm_fixed_shape(thread array_t<T>& a, int d0, int d1 = 0, int d2 = 0, int d3 = 0) {
+    device T* p = a.data;
+    if (d1 == 0) a = array_t<T>(p, d0);
+    else if (d2 == 0) a = array_t<T>(p, d0, d1);
+    else if (d3 == 0) a = array_t<T>(p, d0, d1, d2);
+    else a = array_t<T>(p, d0, d1, d2, d3);
+    if (Zero) for (int i = 0; i < Size; ++i) p[i] = T();
+}
+}  // namespace wp
+"""
+
+
 def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     """Rewrite Warp's generated CUDA module into MSL. Returns (source, {kernel name: param names})."""
     uses_tiles = "wp::tile_" in src
+    uses_fixed = "wp::fixedarray_t<" in src
     if uses_tiles:
         from . import tiles
         header = header + tiles.build_tile_header()
@@ -477,14 +574,19 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
         kernels[name] = names
         struct = f"struct {name}_params {{\n" + "".join(f"    {p};\n" for p in params) + "};\n"
         unpack = "".join(f"    {p} = _p.{n};\n" for p, n in zip(params, names))
+        if uses_fixed:  # this thread's slice of the scratch buffer (host binds it at buffer 1)
+            unpack = ("    device uchar* wpm_fx = _wpm_fx + ulong(_tid) * WPM_FX_BYTES;\n" + unpack)
+            params_fx = "    device uchar* _wpm_fx [[buffer(1)]],\n"
+        else:
+            params_fx = ""
         if uses_tiles:
             # Tile shared memory: the host-sized threadgroup arena helpers reach at threadgroup address 0
             # (see tiles.py). The never-taken store keeps the compiler from dropping the allocation.
-            return (f"{struct}\nkernel void {name}(constant {name}_params& _p [[buffer(0)]],\n"
+            return (f"{struct}\nkernel void {name}(constant {name}_params& _p [[buffer(0)]],\n{params_fx}"
                     f"    threadgroup char* _wp_smem [[threadgroup(0)]],\n"
                     f"    uint _tid [[thread_position_in_grid]])\n{{\n"
                     f"    if (_tid == 0xFFFFFFFFu) _wp_smem[0] = 0;\n{unpack}")
-        return (f"{struct}\nkernel void {name}(constant {name}_params& _p [[buffer(0)]],\n"
+        return (f"{struct}\nkernel void {name}(constant {name}_params& _p [[buffer(0)]],\n{params_fx}"
                 f"    uint _tid [[thread_position_in_grid]])\n{{\n{unpack}")
 
     src = KERNEL_RE.sub(kernel_head, src)
@@ -496,9 +598,16 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     # (per function: var names repeat across functions)
     def qualify_fn(body: str) -> str:
         thread_ptrs = set(ASSIGN_THREAD_PTR_RE.findall(body))
+        while True:  # an element pointer into a thread value is a thread pointer: `p2 = wp::indexref(p1, i)`
+            more = {a for a, b in DERIVED_PTR_RE.findall(body) if b in thread_ptrs} - thread_ptrs
+            if not more:
+                break
+            thread_ptrs |= more
+        body = CAST_ADDR_OF_LOCAL_RE.sub(r"(thread \1*)&(", body)
         body = LOCAL_PTR_RE.sub(lambda m: f"{m.group(1)}{'thread' if m.group(3) in thread_ptrs else 'device'} {m.group(2)}* {m.group(3)};", body)
-        for v in thread_ptrs:  # wp::load(T device*) has no thread overload; dereference directly
+        for v in thread_ptrs:  # wp::load/store(T device*) have no thread overloads; dereference directly
             body = re.sub(rf"wp::load\({v}\)", f"(*{v})", body)
+            body = re.sub(rf"^(\s+)wp::store\({v}, (var_\w+)\);$", rf"\1(*{v}) = \2;", body, flags=re.M)
         return body
     hdr_end = src.index(header) + len(header) if header in src else 0
     head, gen = src[:hdr_end], src[hdr_end:]
@@ -506,6 +615,10 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
         warnings.warn("Warp code uses float64 locals; Apple GPUs have no fp64, so they are computed in fp32",
                       RuntimeWarning, stacklevel=3)
         gen = "\nnamespace wp { typedef float float64; }  // no fp64 on Apple GPUs: fp64 locals run in fp32\n" + gen
+    if uses_fixed:
+        gen, fx_bytes = _fixed_arrays(gen)
+        gen = (f"{FIXED_MARK}{fx_bytes}\nconstant constexpr ulong WPM_FX_BYTES = {fx_bytes};\n"
+               + FIXED_HELPERS + gen)
     gen = "".join(qualify_fn(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
     gen = GEN_REF_RE.sub(r"\1 thread& \2", gen)
     # array_*_slot accessor lambdas always receive array elements: device memory

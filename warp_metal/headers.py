@@ -13,7 +13,7 @@ import warp
 NATIVE = pathlib.Path(warp.__file__).parent / "native"
 # headers whose pointers/casts refer to thread-local values (only their atomics touch device memory)
 MATH_HEADERS = ("vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "svd.h", "solid_angle.h")
-CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "range.h", "rand.h", "noise.h", "svd.h", "hashgrid.h", "bvh.h", "mesh.h", "solid_angle.h"]
+CORE = ["crt.h", "builtin.h", "initializer_array.h", "vec.h", "mat.h", "quat.h", "spatial.h", "intersect.h", "intersect_tri.h", "array.h", "tuple.h", "range.h", "rand.h", "noise.h", "svd.h", "hashgrid.h", "bvh.h", "mesh.h", "solid_angle.h"]
 seen = set()
 
 REF = re.compile(r"(?<!device)(?<=[\w>\]])&(?=[\s)>,])")       # T& x  -> T thread& x
@@ -50,6 +50,8 @@ def qualify(line: str, name: str = "") -> str:
     code = PTR.sub(" __WPM_AS__*" if name in MATH_HEADERS else " device*", code)
     if name in MATH_HEADERS:  # `T& x = *ptr;` refers to whatever the pointer does
         code = re.sub(r"(\w+) thread& (\w+) = \*(\w+);", r"\1 __WPM_AS__& \2 = *\3;", code)
+    if name == "tuple.h":  # forwarding references to the per-element callable (a thread lambda)
+        code = code.replace("Callable&&", "Callable thread&&")
     if name == "bvh.h":
         # bvh_stack_t is the CUDA shared-memory traversal stack (BVH_SHARED_STACK is 0 off CUDA, where
         # queries use a local int stack[]); it only has to compile, so point it at thread memory

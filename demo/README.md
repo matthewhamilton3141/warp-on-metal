@@ -1,4 +1,30 @@
-# Demo: Warp's own fluid sim on a MacBook GPU
+# Demos
+
+## 4,096 robots: Newton's quadruped example on the M4 GPU
+
+`demo/robots.py` builds **Newton's `basic_urdf` example** (XPBD solver, joints, contacts, the full collision
+pipeline) with 4,096 robots, once on Warp's CPU backend and once with its arrays in Metal memory and its launches
+on the GPU (`demo/newton_metal.py`). Newton's code is unmodified. The demo adds only a control input: a Warp kernel
+writes hip and knee targets as a ripple spreading from the centre of the field.
+
+```
+.venv/bin/python demo/robots.py          # → demo/out/robots.mp4 (19.5 s, ~2.5 min to make)
+```
+
+- **The video:** a camera reveal played at simulation speed, then a wall-clock race where each panel shows the latest
+  frame its backend had finished, then the numbers.
+- **The renderer is Warp too:** an analytic ray tracer in the same file (capped cylinders, a walk over the grid of robots,
+  shadow rays) runs on the M4 through warp_metal. A 1920×1080 frame, 2×2 supersampled, takes about 50 ms.
+- **Measured (M4):** 47 ms/frame on the GPU vs 251 ms on Warp CPU, 5.4×. Positions agree within 0.7 mm over the
+  frames both runs reach; contact counts are equal frame by frame (tests/test_newton.py).
+- **What it took:** in-kernel arrays (Newton's polygon clipper re-wraps a local buffer's `.ptr` as another array:
+  each thread gets a slice of a device scratch buffer), views kept as views when a scene moves to Metal
+  (`rigid_contact_count` is `contact_counters[0:1]`), Newton's per-substep scratch arrays allocated in Metal memory,
+  and stream-ordered GPU copies.
+- **Where the GPU time goes:** about 23 ms of kernels per frame. The primitive narrow phase (0.9 ms per substep) and
+  the joint solve lead; the rest of the 47 ms is per-launch overhead across ~180 launches.
+
+## Warp's own fluid sim on a MacBook GPU
 
 `demo/fluid.py` runs **NVIDIA Warp's stable-fluid example** (`warp.examples.core.example_fluid`) twice.
 The left panel uses Warp's CPU backend. The right panel runs on the M4 GPU through `warp_metal`.
