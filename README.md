@@ -14,7 +14,7 @@ wm.synchronize()
 wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.HashGrid / wp.Mesh with device="metal"
 ```
 
-## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 154 tests)
+## What runs (2026-12-07, M4, all checked against Warp's CPU backend; 159 tests)
 
 | Area | Status |
 |---|---|
@@ -22,7 +22,7 @@ wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.Ha
 | **Reverse mode** | backward kernels, `wp.Tape` record / `backward()` / `zero()`. Gradients match CPU to ~1e-6 (FK, particle rollouts, atomics, early returns, structs). Warp's differentiable fluid example optimises with the same losses as CPU |
 | **Tiles** | load/store, elementwise and `tile_map`, reductions, scans, transpose/broadcast/view/reshape, atomics, `tile_matmul`, Cholesky, FFT, sort. Warp's CUDA-only `tile_nbody` and `tile_stream_compaction` examples run unmodified |
 | **Geometry** | `wp.HashGrid` (GPU build: radix sort, O(points)), `wp.Mesh` and `wp.Bvh` (built and refit by Warp on the CPU, then mirrored to the GPU): point, ray and AABB queries; `keep_resident()` for kernels that reach meshes through an array of ids. Warp's SPH and DEM example kernels run unmodified |
-| **Real code** | Newton's cloth example and its rigid-body quadruped example (XPBD joints and contacts, the full collision pipeline with GJK/MPR narrow phase) run unmodified with every kernel on the GPU. Warp's stable-fluid example runs unmodified |
+| **Real code** | Newton's cloth example and its rigid-body quadruped example (XPBD joints and contacts, the full collision pipeline with GJK/MPR narrow phase) run unmodified with every kernel on the GPU. Warp's stable-fluid example runs unmodified. NVIDIA's NeDO neural cloth solver runs with its source untouched, PyTorch on MPS sharing GPU buffers with the Warp kernels (see below) |
 | **Not supported** | fp64 data (Apple GPUs have none; fp64 locals run as fp32 with a warning), fp16/bf16 tiles, volumes, tile mesh/BVH queries, streams and graph capture |
 
 ## Speed (M4, 10-core GPU)
@@ -50,6 +50,19 @@ wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.Ha
 
 Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
 
+## NeDO (neural cloth) on the M4
+
+[NeDO](https://github.com/zhojyu/nedo) (Zhou, Zhou, Cao, Macklin, Chen) is PyTorch + Warp + Triton on CUDA. `demo/nedo_metal.py` runs it on the Mac GPU without editing its source: torch runs on `mps`, and NeDO's Warp kernels run on Metal over the same buffers through `warp_metal.torch_interop` (zero-copy; the two command queues are ordered automatically). The CUDA-only parts are swapped at the boundary: its Triton spatial-hash kernels are re-written as Warp kernels, its fused Triton network falls back to NeDO's own PyTorch network, and CUDA graphs are off.
+
+```sh
+uv pip install --python .venv/bin/python torch scipy pyyaml trimesh
+git clone https://github.com/zhojyu/nedo demo/out/nedo/nedo   # then unpack NeDO's nedo-examples.zip next to it
+.venv/bin/python demo/nedo_metal.py --config examples/configs/franka.yaml --iterations 10 --output demo/out/nedo/runs/franka
+.venv/bin/python demo/nedo_render.py demo/out/nedo/runs/franka --env concrete      # Warp ray tracer, on Metal
+```
+
+`--device cpu` runs the same code on torch's CPU and Warp's CPU backend. The franka shirt fold (13K triangles, 10,140 steps at 10 solver iterations) takes 24 min on the M4. It is far slower than NeDO's tuned CUDA path, which fuses the network in Triton and replays CUDA graphs. At NeDO's default 5 iterations the cloth shimmers slightly; this happens on CUDA too. `demo/nedo_franka.py` fits [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie)'s Franka Panda (`franka_emika_panda/`, copied to `demo/out/nedo/menagerie/`; needs `mujoco`) to NeDO's arm, and `nedo_render.py --visual` draws it. Unofficial; not affiliated with NVIDIA or the NeDO authors.
+
 ## How the hard parts map
 
 - **Address spaces.** Metal needs one on every pointer and reference. Pointers into arrays become `device`, tile arena pointers `threadgroup`, locals `thread`; each declaration is decided by what it is initialised from.
@@ -65,6 +78,7 @@ Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
 | `warp_metal/codegen.py` | Warp's generated CUDA → MSL (`cuda_source`, `to_msl`) |
 | `warp_metal/tiles.py` | tile headers → MSL, threadgroup arena, simdgroup matmul, sort |
 | `warp_metal/geometry.py` | Metal-backed `HashGrid`, `Mesh`, `Bvh` |
+| `warp_metal/torch_interop.py` | `from_torch` for `mps` tensors, ordering between torch's and warp_metal's queues |
 | `warp_metal/runtime.py` | device, zero-copy memory, compile cache, `launch`, `launch_tiled`, Tape, `install()` |
 | `warp_metal/metal_atomics.h` | Metal implementations of Warp's scalar atomics |
 | `tests/` | pytest; every kernel checked against Warp's CPU backend |
@@ -88,3 +102,5 @@ Licensed under Apache-2.0 (see `LICENSE`), like Warp.
 ### Credits
 
 The Orange Justice reference for `demo/orange_justice.py` is "[Orange justice](https://sketchfab.com/3d-models/orange-justice-31b3596641af4e238c1491c450cc6df5)" by [Coldary](https://sketchfab.com/Coldary), licensed [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/). Only its skeleton's motion is used, retargeted onto the Unitree G1; the model is not included in this repository.
+
+NeDO, its checkpoint and example data, and MuJoCo Menagerie's Franka Panda model (Apache-2.0) are downloaded separately and not included here.

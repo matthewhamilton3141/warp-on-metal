@@ -347,6 +347,20 @@ def test_mesh_refit_after_gpu_move():
     assert abs(out[3][0] - 2.0) < 0.05  # the ray now hits the radius-2 sphere
 
 
+def test_mesh_id_stable_across_refit():
+    """Ids stored in tables (arrays of structs, keep_resident) must keep working after a refit."""
+    verts, idx = _sphere_mesh(8, 16)
+    pts = wm.from_numpy(verts, wp.vec3)
+    m = geometry.Mesh(points=pts, indices=wm.from_numpy(idx, wp.int32))
+    first, desc = m.id, m._desc
+    pts.numpy()[...] = verts * 2.0
+    m.refit()
+    m.refit()
+    assert m._desc is desc and m.id == first  # same descriptor buffer, rewritten in place
+    out = _run_mesh_queries(first, np.zeros((1, 3), np.float32), np.array([[1.0, 0.0, 0.0]], np.float32), "metal")
+    assert abs(out[3][0] - 2.0) < 0.05  # the old id sees the refit surface
+
+
 @wp.kernel
 def bvh_queries(bvh: wp.uint64, lo: wp.array(dtype=wp.vec3), hi: wp.array(dtype=wp.vec3),
                 o: wp.array(dtype=wp.vec3), d: wp.array(dtype=wp.vec3),

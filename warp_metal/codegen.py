@@ -44,6 +44,9 @@ def cuda_source(kernel, backward: bool = False, block_dim=None) -> str:
 
 KERNEL_RE = re.compile(r'extern "C" __global__ void (\w+_cuda_kernel_(?:forward|backward))\(\s*(.*?)\)\s*\{', re.S)
 IDX_RE = re.compile(r"const size_t _idx = .*?;")
+# @wp.kernel(grid_stride=True): a loop striding by the CUDA grid size. On Metal every element gets its own
+# thread, so the loop runs once (the increment jumps past the end; `continue` from an early return exits).
+GRID_STRIDE_RE = re.compile(r"for \(size_t _idx = [^;]*?threadIdx\.x\);\s*_idx < dim\.size;\s*_idx \+= [^;{]*?gridDim\.x\)\)")
 # local pointer declarations, any element type (wp:: types and generated structs)
 LOCAL_PTR_RE = re.compile(r"^(\s+)((?:const )?[A-Za-z_][^;=()]*?)\* (var_\w+);", re.M)
 # Metal: every reference needs an address space. Generated helpers (struct constructors, operator+=,
@@ -593,6 +596,7 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
     if not kernels:
         raise ValueError("no forward kernel found in generated source")
     src = IDX_RE.sub("const size_t _idx = _tid;", src)
+    src = GRID_STRIDE_RE.sub("for (size_t _idx = _tid; _idx < dim.size; _idx = dim.size)", src)
 
     # local pointer declarations: element addresses live in device memory, `&local.field` in thread memory
     # (per function: var names repeat across functions)

@@ -575,7 +575,7 @@ def _layout_info() -> dict:
         f"    out[{i}] = (int)({w});\n" for i, w in enumerate(writes)) + "}\n"
     out = runtime.zeros(len(writes), wp.int32)
     _enqueue(_pso("layout", src, "geo_layout"), struct.pack("<Q", _addr(out)[0]), [_addr(out)[1]], 1, tg=1)
-    runtime.synchronize()
+    runtime.synchronize_all()
     vals = runtime._np_view(out).tolist()
     _layout = {}
     for (st, f), v in zip(keys, vals):
@@ -633,7 +633,7 @@ class _Geometry:
     """Shared plumbing: a descriptor buffer whose GPU address is the kernel-facing id."""
 
     def _publish(self, raw: bytes):
-        if self._desc is None or self._desc.shape[0] < len(raw):
+        if self._desc is None or self._desc.shape[0] * 4 < len(raw):  # shape is in int32 words
             self._desc = runtime.zeros(len(raw) // 4, wp.int32)
             if getattr(self, "id", None):
                 runtime.unregister_handle(self.id)
@@ -673,8 +673,8 @@ class Mesh(_Geometry):
             kw["bvh_leaf_size"] = bvh_leaf_size
         if self.groups is not None:
             kw["groups"] = self.groups
-        runtime.synchronize()  # Warp's CPU builder reads points written by earlier GPU launches
-        self._host = wp.Mesh(points=self.points, indices=self.indices, velocities=self.velocities,
+        runtime.synchronize_all()  # Warp's CPU builder reads points written by earlier GPU launches
+        self._host = wp._src.types.Mesh(points=self.points, indices=self.indices, velocities=self.velocities,
                              support_winding_number=support_winding_number, **kw)
         self.device = "metal"
         self._mirror, self._desc, self.id = _Mirror(), None, 0
@@ -721,7 +721,7 @@ class Mesh(_Geometry):
 
     def refit(self):
         """Refit after the points moved (Warp's CPU refit over the shared points, then re-mirror)."""
-        runtime.synchronize()
+        runtime.synchronize_all()
         self._host.refit()
         self._upload()
 
@@ -738,8 +738,8 @@ class Bvh(_Geometry):
             kw["groups"] = self.groups
         if leaf_size is not None:
             kw["leaf_size"] = leaf_size
-        runtime.synchronize()
-        self._host = wp.Bvh(self.lowers, self.uppers, **kw)
+        runtime.synchronize_all()
+        self._host = wp._src.types.Bvh(self.lowers, self.uppers, **kw)
         self.device = "metal"
         self._mirror, self._desc, self.id = _Mirror(), None, 0
         self._upload()
@@ -751,7 +751,7 @@ class Bvh(_Geometry):
         self._publish(raw)
 
     def refit(self):
-        runtime.synchronize()
+        runtime.synchronize_all()
         self._host.refit()
         self._upload()
 

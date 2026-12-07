@@ -435,6 +435,9 @@ def resident_count(obj) -> int:
 
 
 # ---------------------------------------------------------------- command stream
+_pre_encode_hooks: list = []  # called before anything is encoded (another queue's work to order after)
+
+
 class _Stream:
     def __init__(self):
         self.cb = None  # open command buffer
@@ -450,6 +453,8 @@ class _Stream:
         return self.cb is not None or bool(self.inflight)
 
     def encoder(self):
+        for hook in _pre_encode_hooks:  # e.g. torch_interop: wait for torch's queue first
+            hook()
         if self.enc is None:
             self.cb = queue.commandBuffer()
             self.enc = self.cb.computeCommandEncoder()  # serial dispatch type
@@ -493,6 +498,15 @@ def synchronize() -> None:
     """Commit pending launches and wait for all GPU work; raises on GPU errors."""
     if _stream.busy:
         _stream.wait()
+
+
+def synchronize_all() -> None:
+    """synchronize(), and first wait for any other queue writing the same memory (torch_interop).
+
+    For host code (Warp's CPU BVH builder/refit) that reads buffers another queue may still be writing."""
+    for hook in _pre_encode_hooks:
+        hook()
+    synchronize()
 
 
 class _RawView:
