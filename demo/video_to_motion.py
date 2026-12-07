@@ -73,6 +73,151 @@ def extract(video: str, fps: float = 30.0):
     return pts, np.asarray(vis), np.asarray(ts)
 
 
+# ---------------------------------------------------------------- or a 3D animation (glTF / GLB)
+# MediaPipe landmark -> bone of an Unreal, Mixamo, 3ds Max Biped or Roblox R15 skeleton (first name found wins).
+# R15 has no fingers or toes: its exports need end nodes LeftHandEnd/RightHandEnd and LeftToe/RightToe
+GLTF_BONES = {
+    11: ["upperarm_l", "LeftArm", "bip L UpperArm", "LeftUpperArm"], 12: ["upperarm_r", "RightArm", "bip R UpperArm", "RightUpperArm"],
+    13: ["lowerarm_l", "LeftForeArm", "bip L Forearm", "LeftLowerArm"], 14: ["lowerarm_r", "RightForeArm", "bip R Forearm", "RightLowerArm"],
+    15: ["hand_l", "LeftHand", "bip L Hand"], 16: ["hand_r", "RightHand", "bip R Hand"],
+    # 3ds Max Biped hands often have a thumb and a single finger: aim at that finger
+    17: ["pinky_01_l", "LeftHandPinky1", "bip L Finger4", "bip L Finger1", "LeftHandEnd"], 18: ["pinky_01_r", "RightHandPinky1", "bip R Finger4", "bip R Finger1", "RightHandEnd"],
+    19: ["index_01_l", "LeftHandIndex1", "bip L Finger1", "LeftHandEnd"], 20: ["index_01_r", "RightHandIndex1", "bip R Finger1", "RightHandEnd"],
+    23: ["thigh_l", "LeftUpLeg", "bip L Thigh", "LeftUpperLeg"], 24: ["thigh_r", "RightUpLeg", "bip R Thigh", "RightUpperLeg"],
+    25: ["calf_l", "LeftLeg", "bip L Calf", "LeftLowerLeg"], 26: ["calf_r", "RightLeg", "bip R Calf", "RightLowerLeg"],
+    27: ["foot_l", "LeftFoot", "bip L Foot"], 28: ["foot_r", "RightFoot", "bip R Foot"],
+    31: ["ball_l", "LeftToeBase", "bip L Toe0", "LeftToe"], 32: ["ball_r", "RightToeBase", "bip R Toe0", "RightToe"],
+}
+G1_LEG = 0.64   # the G1's hip -> knee -> ankle length, metres
+
+
+def _gltf_load(path):
+    import json
+    import struct
+    raw = pathlib.Path(path).read_bytes()
+    if raw[:4] == b"glTF":
+        n = struct.unpack("<I", raw[12:16])[0]
+        doc = json.loads(raw[20:20 + n])
+        rest = raw[20 + n:]
+        bin_ = rest[8:8 + struct.unpack("<I", rest[:4])[0]] if rest else b""
+        buffers = [bin_]
+    else:
+        doc = json.loads(raw)
+        buffers = [(pathlib.Path(path).parent / b["uri"]).read_bytes() for b in doc["buffers"]]
+    ncomp = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
+    ctype = {5126: np.float32, 5123: np.uint16, 5121: np.uint8, 5122: np.int16, 5120: np.int8}
+    scale = {5123: 65535.0, 5121: 255.0, 5122: 32767.0, 5120: 127.0}
+
+    def accessor(i):
+        a = doc["accessors"][i]
+        bv = doc["bufferViews"][a["bufferView"]]
+        dt, k = np.dtype(ctype[a["componentType"]]), ncomp[a["type"]]
+        off = bv.get("byteOffset", 0) + a.get("byteOffset", 0)
+        stride = bv.get("byteStride", dt.itemsize * k)
+        buf = buffers[bv["buffer"]]
+        rows = [np.frombuffer(buf, dt, k, off + r * stride) for r in range(a["count"])]
+        x = np.stack(rows).astype(np.float64)
+        if a.get("normalized") and a["componentType"] in scale:
+            x = np.maximum(x / scale[a["componentType"]], -1.0)
+        return x
+    return doc, accessor
+
+
+def _quat_mat(q):
+    x, y, z, w = q
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def extract_gltf(path: str, fps: float = 30.0, anim: int = 0, loop: bool = True):
+    """The same (frames, 33, 3) landmarks, visibility and frame times as extract(), from a skinned glTF animation:
+    the skeleton's joints, in the robot's axes, scaled so the legs are as long as a G1's."""
+    doc, acc = _gltf_load(path)
+    nodes = doc["nodes"]
+    names = [nd.get("name", "") for nd in nodes]
+    skin = set(max(doc.get("skins", [{"joints": []}]), key=lambda s: len(s["joints"]))["joints"])
+
+    def find(cands):
+        for c in cands:
+            hits = [i for i, n in enumerate(names) if n == c or n.startswith(c + "_") or n.endswith(":" + c)]
+            hits.sort(key=lambda i: i not in skin)
+            if hits:
+                return hits[0]
+        raise SystemExit(f"no bone named any of {cands} in {path}")
+    bone = {lm: find(c) for lm, c in GLTF_BONES.items()}
+
+    # rest pose, then the animation's channels on top
+    T = np.array([nd.get("translation", [0, 0, 0]) for nd in nodes], np.float64)
+    R = np.array([nd.get("rotation", [0, 0, 0, 1]) for nd in nodes], np.float64)
+    S = np.array([nd.get("scale", [1, 1, 1]) for nd in nodes], np.float64)
+    M = {i: np.array(nd["matrix"], np.float64).reshape(4, 4).T for i, nd in enumerate(nodes) if "matrix" in nd}
+    a = doc["animations"][anim]
+    chans = []
+    for ch in a["channels"]:
+        smp = a["samplers"][ch["sampler"]]
+        t, v = acc(smp["input"])[:, 0], acc(smp["output"])
+        if smp.get("interpolation") == "CUBICSPLINE":
+            v = v[1::3]
+        chans.append((ch["target"]["node"], ch["target"]["path"], t, v, smp.get("interpolation", "LINEAR")))
+    t0 = min(c[2][0] for c in chans)
+    t1 = max(c[2][-1] for c in chans)
+    n = int(round((t1 - t0) * fps)) + (0 if loop else 1)   # a loop's last key repeats its first
+    ts = t0 + np.arange(n) / fps
+    parent = {c: i for i, nd in enumerate(nodes) for c in nd.get("children", [])}
+    order, seen = [], set()
+
+    def visit(i):
+        if i in seen:
+            return
+        if i in parent:
+            visit(parent[i])
+        seen.add(i)
+        order.append(i)
+    for i in range(len(nodes)):
+        visit(i)
+
+    pts = np.zeros((n, 33, 3))
+    for f, tf in enumerate(ts):
+        Tf, Rf, Sf = T.copy(), R.copy(), S.copy()
+        for node, what, t, v, interp in chans:
+            k = int(np.clip(np.searchsorted(t, tf, side="right") - 1, 0, len(t) - 1))
+            k1 = min(k + 1, len(t) - 1)
+            u = 0.0 if interp == "STEP" or k1 == k else float(np.clip((tf - t[k]) / (t[k1] - t[k]), 0.0, 1.0))
+            if what == "rotation":
+                q1 = v[k1] * np.sign(np.dot(v[k], v[k1]) + 1e-12)
+                q = v[k] * (1 - u) + q1 * u
+                Rf[node] = q / np.linalg.norm(q)
+            elif what == "translation":
+                Tf[node] = v[k] * (1 - u) + v[k1] * u
+            elif what == "scale":
+                Sf[node] = v[k] * (1 - u) + v[k1] * u
+        W = {}
+        for i in order:
+            L = M.get(i)
+            if L is None:
+                L = np.eye(4)
+                L[:3, :3] = _quat_mat(Rf[i]) * Sf[i]
+                L[:3, 3] = Tf[i]
+            W[i] = W[parent[i]] @ L if i in parent else L
+        for lm, b in bone.items():
+            pts[f, lm] = W[b][:3, 3]
+
+    # glTF is y-up; face the robot's +x the way the skeleton faces (its left is +y), hip-centred, G1-sized legs
+    up = np.array([0.0, 1.0, 0.0])
+    left = (pts[:, 23] - pts[:, 24]).mean(0)
+    left -= up * left.dot(up)
+    left /= np.linalg.norm(left)
+    fwd = np.cross(left, up)
+    pts = pts @ np.stack([fwd, left, up]).T
+    pts -= 0.5 * (pts[:, 23:24] + pts[:, 24:25])
+    leg = np.mean(np.linalg.norm(pts[:, 25] - pts[:, 23], axis=-1) + np.linalg.norm(pts[:, 27] - pts[:, 25], axis=-1))
+    pts *= G1_LEG / leg
+    vis = np.zeros((n, 33))
+    vis[:, list(GLTF_BONES)] = 1.0
+    return pts, vis, ts - t0
+
+
 # segments to match: (G1 joint frame, G1 joint frame) vs (landmark, landmark), weight
 # G1 joint indices are Newton joint numbers (= child body numbers); landmarks are MediaPipe's
 SEGMENTS = [
@@ -84,6 +229,9 @@ SEGMENTS = [
     ((7, 1), (24, 23), 1.0),                                  # hip line
 ]
 FEET = [(6, (27, 31)), (12, (28, 32))]                        # ankle-roll body's +x vs heel->toe, weak
+# hands: the G1's hand points along its wrist-yaw body's +x (continuing the forearm); the dancer's from the
+# wrist to between the index and pinky knuckles
+HANDS = [(22, (0.995, 0.019, -0.099), 15, (17, 19)), (29, (0.995, -0.019, -0.099), 16, (18, 20))]
 
 
 def _fk_torch(torch, m, root_rot, q):
@@ -131,7 +279,7 @@ def _rotvec_to_mat(torch, v):
     return T
 
 
-def retarget(pts, vis, iters=1500, loop=True, smooth=2.0, balance=50.0, log=print):
+def retarget(pts, vis, iters=1500, loop=True, smooth=0.5, balance=50.0, log=print):
     """Joint angles (frames, 29) and pelvis quaternions (frames, 4, xyzw) that point the G1's limbs like the dancer's."""
     import torch
     import newton
@@ -149,7 +297,7 @@ def retarget(pts, vis, iters=1500, loop=True, smooth=2.0, balance=50.0, log=prin
     q[:, [O.LE, O.RE]] = 1.0
     q.requires_grad_(True)
     rv = torch.zeros(F, 3, dtype=torch.float64, requires_grad=True)
-    frozen = [O.LAR, O.RAR, 19, 20, 21, 26, 27, 28]      # ankle roll and wrists: no landmarks pin them well
+    frozen = [O.LAR, O.RAR]                               # ankle roll: no landmark pins it
     free = torch.ones(O.ND, dtype=torch.float64)
     free[frozen] = 0.0
     opt = torch.optim.Adam([q, rv], lr=0.03)
@@ -177,6 +325,12 @@ def retarget(pts, vis, iters=1500, loop=True, smooth=2.0, balance=50.0, log=prin
             d_r = unit(bodies[:, b, :3, 0])
             d_h = unit(P[:, lb] - P[:, la])
             loss = loss + 0.3 * (d_r - d_h).pow(2).sum(-1).mean()
+        for b, axis, lw, (la, lb) in HANDS:
+            d_r = unit(bodies[:, b, :3, :3] @ torch.tensor(axis, dtype=torch.float64))
+            d_h = unit(0.5 * (P[:, la] + P[:, lb]) - P[:, lw])
+            c = torch.minimum(V[:, lw], torch.minimum(V[:, la], V[:, lb]))
+            loss = loss + 0.5 * (c * (d_r - d_h).pow(2).sum(-1)).mean()
+        loss = loss + 0.05 * (qq[:, 19].pow(2) + qq[:, 26].pow(2)).mean()   # wrist twist: one direction can't pin it
         # both feet on the floor when the dancer's are: match the height difference between the ankles
         # (in metres; the G1's legs are about as long as a person's)
         loss = loss + 20.0 * ((J[:, 5, 2] - J[:, 11, 2]) - (P[:, 27, 2] - P[:, 28, 2])).pow(2).mean()
@@ -202,6 +356,27 @@ def retarget(pts, vis, iters=1500, loop=True, smooth=2.0, balance=50.0, log=prin
     return qq.astype(np.float32), _mat_to_quat(R).astype(np.float32)
 
 
+WRISTS = [19, 20, 21, 26, 27, 28]   # roll, pitch, yaw of each wrist
+
+
+def smooth_joints(q, joints=WRISTS, sigma=2.5, loop=True):
+    """Gaussian-smooth some joint columns of q (frames, 29) over time, sigma in frames. The hand directions come
+    from MediaPipe's few hand landmarks, which jitter by about as much as the wrists really move from frame to
+    frame; about 0.1 s of smoothing removes most of that and keeps most of the movement."""
+    q = q.copy()
+    k = np.arange(-int(4 * sigma), int(4 * sigma) + 1)
+    g = np.exp(-0.5 * (k / sigma) ** 2)
+    g /= g.sum()
+    x = q[:, joints].astype(np.float64)
+    if loop:
+        y = sum(w * np.roll(x, -kk, 0) for kk, w in zip(k, g))
+    else:
+        pad = np.pad(x, ((len(k) // 2, len(k) // 2), (0, 0)), mode="edge")
+        y = np.stack([np.convolve(pad[:, j], g[::-1], mode="valid") for j in range(x.shape[1])], 1)
+    q[:, joints] = y
+    return q
+
+
 def _mat_to_quat(R):
     """(n, 3, 3) rotation matrices to (n, 4) xyzw quaternions."""
     out = np.zeros((len(R), 4))
@@ -225,16 +400,25 @@ def _mat_to_quat(R):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("video")
+    ap.add_argument("video", help="a video of the dance, or a skinned 3D animation (.glb / .gltf)")
     ap.add_argument("--name", default="dance")
     ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--iters", type=int, default=1500)
     ap.add_argument("--no-loop", action="store_true", help="the clip is not one loop of the dance")
+    ap.add_argument("--wrist-smooth", type=float, help="wrist smoothing, Gaussian sigma in frames (0: off; "
+                    "default 2.5 for a video, 0 for a 3D animation, whose hands don't jitter)")
     args = ap.parse_args()
-    pts, vis, ts = extract(args.video, args.fps)
+    is_3d = args.video.lower().endswith((".glb", ".gltf"))
+    if is_3d:
+        pts, vis, ts = extract_gltf(args.video, args.fps, loop=not args.no_loop)
+    else:
+        pts, vis, ts = extract(args.video, args.fps)
     fps = 1.0 / float(np.diff(ts).mean())
     print(f"{len(ts)} frames at {fps:.1f} fps, pose found in {(vis.max(1) > 0).sum()}")
     q, root_rot = retarget(pts, vis, args.iters, loop=not args.no_loop)
+    wrist_smooth = args.wrist_smooth if args.wrist_smooth is not None else (0.0 if is_3d else 2.5)
+    if wrist_smooth > 0:
+        q = smooth_joints(q, sigma=wrist_smooth, loop=not args.no_loop).astype(np.float32)
     OUT.mkdir(exist_ok=True)
     out = OUT / f"{args.name}_motion.npz"
     np.savez(out, q=q, root_rot=root_rot, fps=fps, loop=not args.no_loop)

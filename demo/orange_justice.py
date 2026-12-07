@@ -4,13 +4,18 @@ Nothing is scripted at run time. Each G1 is a free body under gravity in NVIDIA 
 drives, contacts), and a neural network sets its 29 joint targets 50 times a second from what the
 robot senses. The network learns by PPO to imitate a reference dance (DeepMimic-style motion
 imitation): reward for matching the reference's joint angles, velocities, hand and foot positions and
-pelvis pose, and an episode ends when the robot falls. The reference comes from a video of the dance,
-through demo/video_to_motion.py (pose estimation, then retargeting onto the G1).
+pelvis pose, and an episode ends when the robot falls. The reference comes from a 3D animation of the
+dance (or a video of it), retargeted onto the G1 by demo/video_to_motion.py.
+
+Reference animation: "Orange justice" by Coldary (https://sketchfab.com/Coldary),
+https://sketchfab.com/3d-models/orange-justice-31b3596641af4e238c1491c450cc6df5, licensed CC BY 4.0
+(http://creativecommons.org/licenses/by/4.0/). Changed: only its skeleton's motion is used, retargeted onto
+the Unitree G1's joint angles; the model itself is not included in this repository.
 
 Every physics step, observation and reward runs in Warp kernels on the M4 through warp-on-metal; the
 network trains with PyTorch on the same GPU (MPS).
 
-    .venv/bin/python demo/video_to_motion.py dance.mov --name oj   # → demo/out/oj_motion.npz
+    .venv/bin/python demo/video_to_motion.py orange_justice.glb --name oj   # → demo/out/oj_motion.npz
     .venv/bin/python demo/orange_justice.py preview          # filmstrip of the reference, no physics
     .venv/bin/python demo/orange_justice.py train            # → demo/out/oj_policy.pt
     .venv/bin/python demo/orange_justice.py play             # the trained crowd → demo/out/orange_justice.mp4
@@ -57,7 +62,7 @@ KEY_BODIES = [6, 12, 22, 29, 19, 26, 4, 10]   # feet, hands, elbows, knees
 
 
 # ---------------------------------------------------------------- the reference dance
-def load_motion(path=MOTION, smooth_s=0.05):
+def load_motion(path=MOTION, smooth_s=0.03):
     """A looping G1 motion from demo/video_to_motion.py, resampled to NREF samples: joint angles, pelvis
     orientation and the loop's length in seconds."""
     d = np.load(path)
@@ -173,7 +178,8 @@ def preview(args):
         full = np.zeros(NQ, np.float32)
         full[:7], full[7:] = ref["root"][i], ref["q"][i]
         _, bq = _sole_height(g1, m, full)
-        img = r(bq, (3.2, 0.9, 1.1), (0.0, 0.0, 0.75), fov=36)
+        th = math.atan2(0.9, 3.2) + math.radians(args.view)   # + orbits to the robot's left, - to its right
+        img = r(bq, (3.32 * math.cos(th), 3.32 * math.sin(th), 1.1), (0.0, 0.0, 0.75), fov=36)
         ImageDraw.Draw(img).text((8, 8), f"phase {i / NREF:.2f}", fill=255)
         tiles.append(img)
     sheet = Image.new("L", (400 * len(tiles), 480))
@@ -277,7 +283,12 @@ def evaluate(grid: int, spacing: float, period: float, max_steps: int,
     d_ = int(0)
     if steps[w] >= max_steps:
         d_ = 2
-    if p[2] < 0.45 or g[2] > -0.5 or exy > 0.36:   # fell, or wandered more than 0.6 m off its spot
+    # fell, or wandered more than 0.6 m off its spot; written so a NaN state (a blown-up sim) also ends the
+    # episode, since every comparison with NaN is false
+    if not (p[2] >= 0.45 and g[2] <= -0.5 and exy <= 0.36):
+        d_ = 1
+    if wp.isnan(rew[w]):
+        rew[w] = 0.0
         d_ = 1
     done[w] = d_
 
@@ -430,6 +441,15 @@ class DanceEnv:
         wm.copy(self.done, np.zeros(self.n, np.int32))
         return obs
 
+    def reset_where(self, which: np.ndarray):
+        """Restart the episodes flagged in `which` (n,) and return fresh observations for every robot."""
+        with nm.metal_allocations():
+            wm.copy(self.done, which.astype(np.int32))
+            self._reset_done()
+            obs = self._observe()
+        wm.copy(self.done, np.zeros(self.n, np.int32))
+        return obs
+
     def step(self, actions: np.ndarray):
         """Apply actions (n, 29) for one 20 ms control step; returns obs, reward, done (0, 1 fell, 2 time limit)."""
         dt = CTRL_DT / self.substeps
@@ -497,7 +517,7 @@ def make_policy(torch, obs_dim, act_dim, init_std=0.8):
 def train(args):
     torch, dev = _torch()
     nm.route_launches()
-    env = DanceEnv(args.envs)
+    env = DanceEnv(args.envs, motion=args.motion)
     pol = make_policy(torch, OBS, ND).to(dev)
     opt = torch.optim.Adam(pol.parameters(), lr=args.lr)
     lr, T, N = args.lr, args.horizon, args.envs
@@ -509,12 +529,22 @@ def train(args):
         ck = torch.load(out, map_location=dev)
         pol.load_state_dict(ck["policy"])
         start_it = ck.get("iteration", 0)
+        if "optim" in ck:
+            opt.load_state_dict(ck["optim"])
+            lr = ck.get("lr", lr)
+        else:
+            # no Adam moments saved: a fresh Adam's first steps move every weight by about lr, which at the
+            # default rate wrecks a trained policy (KL ~100); start tiny and let the KL schedule raise it
+            lr = 1e-5
+        for gq in opt.param_groups:
+            gq["lr"] = lr
         print("resumed from", out, "iteration", start_it)
     obs = env.reset_all()
     ep_len = np.zeros(N)
     finished = []
     t_start = time.time()
     log = open(out.with_suffix(".log"), "a")
+    rates, slow, nan_rows = [], 0, 0
     for it in range(start_it, start_it + args.iters):
         t0 = time.time()
         b_obs = torch.zeros(T, N, OBS, device=dev)
@@ -535,6 +565,13 @@ def train(args):
                 v = pol.critic(o).squeeze(-1)
                 b_val[t] = v
                 obs, rew, done, terms = env.step(a.clamp(-4.0, 4.0).cpu().numpy())
+                terms = np.nan_to_num(terms)   # a robot the kernel caught blowing up still reports NaN terms
+                bad = ~(np.isfinite(obs).all(1) & np.isfinite(rew))
+                if bad.any():   # last line of defence: one NaN row would poison the shared normalizer
+                    obs = np.nan_to_num(env.reset_where(bad))
+                    rew, terms = np.nan_to_num(rew), np.nan_to_num(terms)
+                    done = np.where(bad, 1, done)
+                    nan_rows += int(bad.sum())
                 term_sum += terms.mean(0)
                 r = torch.from_numpy(rew).to(dev)
                 timeout = torch.from_numpy((done == 2).astype(np.float32)).to(dev)
@@ -592,12 +629,22 @@ def train(args):
         line = (f"it {it:5d}  {T * N / dt_it:7.0f} samples/s (sim {t_sim:.1f}s, update {dt_it - t_sim:.1f}s)  "
                 f"reward {b_rew.mean().item():.3f}  episode {mean_len:5.2f}s  pose {tm[0]:.2f} vel {tm[1]:.2f} "
                 f"key {tm[2]:.2f} root {tm[3]:.2f} xy {tm[4]:.2f}  std {pol.log_std.exp().mean().item():.2f}  "
-                f"lr {lr:.1e} kl {kl_mean:.3f}  wall {(time.time() - t_start) / 60:.1f} min")
+                f"lr {lr:.1e} kl {kl_mean:.3f}  wall {(time.time() - t_start) / 60:.1f} min"
+                + (f"  nan-reset {nan_rows}" if nan_rows else ""))
         print(line, flush=True)
         log.write(line + "\n")
         log.flush()
-        if (it + 1) % 25 == 0 or it == start_it + args.iters - 1:
-            torch.save({"policy": pol.state_dict(), "iteration": it + 1}, out)
+        # stall guard: when something else takes the GPU, throughput collapses and macOS can starve
+        # WindowServer into a watchdog panic; save and stop instead of fighting for it
+        rates.append(T * N / dt_it)
+        base = float(np.median(rates[1:21])) if len(rates) > 5 else None
+        slow = slow + 1 if base and rates[-1] < 0.4 * base else 0
+        if (it + 1) % 25 == 0 or it == start_it + args.iters - 1 or slow >= 5:
+            torch.save({"policy": pol.state_dict(), "optim": opt.state_dict(), "lr": lr, "iteration": it + 1}, out)
+        if slow >= 5:
+            print(f"throughput fell to {rates[-1]:.0f} samples/s (baseline {base:.0f}): saved iteration {it + 1} "
+                  "and stopped; resume with --resume", flush=True)
+            break
 
 
 
@@ -614,7 +661,8 @@ def rollout(args):
     """Run the trained policy (its mean action, no noise) and return the frames' body poses."""
     torch, dev, pol, iteration = _load_policy(args.policy)
     nm.route_launches()
-    env = DanceEnv(args.robots, spacing=args.spacing, max_seconds=1e6, auto_reset=False, fixed_phase=0.0)
+    env = DanceEnv(args.robots, spacing=args.spacing, max_seconds=1e6, auto_reset=False, fixed_phase=0.0,
+                   motion=getattr(args, "motion", MOTION))
     obs = env.reset_all()
     every = max(1, round(1.0 / (args.fps * CTRL_DT)))
     frames, fell, t_step = [env.body_q()], np.zeros(args.robots, bool), []
@@ -656,7 +704,9 @@ def play(args):
         f_big, f_mid, f_small, f_huge = _font(23, True), _font(15, True), _font(12), _font(42, True)
     sc = W / 1920
     n = len(frames)
-    t_close, t_pull = 0.40 * n, 0.70 * n
+    # close shot, pull back, then the end card: 30% of the video but at least 3.5 s, so it can be read
+    t_pull = n - max(0.30 * n, 3.5 * args.fps)
+    t_close = t_pull * 0.40 / 0.70
     g = env.grid
     homes = np.stack([((np.arange(args.robots) % g) - 0.5 * (g - 1)) * args.spacing,
                       ((np.arange(args.robots) // g) - 0.5 * (g - 1)) * args.spacing], 1).astype(np.float32)
@@ -682,10 +732,12 @@ def play(args):
             a_text = min(1.0, k / (0.5 * args.fps))
             fade = min(1.0, (m - 1 - k) / (1.0 * args.fps))
             img = _scrim(img, top=int(420 * sc), bottom=int(160 * sc), strength=0.85)
-            _text(img, (W // 2, int(96 * sc)), "Trained, not scripted", f_huge, int(255 * a_text), "ma")
-            _text(img, (W // 2, int(206 * sc)), f"PPO on an Apple M4 in {args.train_time} · NVIDIA Newton · Warp",
+            _text(img, (W // 2, int(96 * sc)), f"Trained PPO on Apple M4 in {args.train_time}", f_huge, int(255 * a_text), "ma")
+            _text(img, (W // 2, int(206 * sc)), f"{args.cpu_time} on Warp's CPU backend · NVIDIA Newton · Warp",
                   f_mid, int(215 * a_text), "ma")
             _text(img, (W // 2, int(272 * sc)), "warp-on-metal", f_big, int(255 * a_text), "ma")
+            _text(img, (W // 2, H - int(70 * sc)), "Imitating \u201cOrange justice\u201d by Coldary \u00b7 CC BY 4.0",
+                  f_small, int(170 * a_text), "ma")
             img = Image.eval(img, lambda v, fade=fade: int(v * fade))
         img.save(frames_dir / f"f_{i:05d}.png")
         if i % 50 == 0:
@@ -702,24 +754,28 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("preview")
     p.add_argument("--frames", type=int, default=8)
+    p.add_argument("--view", type=float, default=0.0, help="orbit the camera by this many degrees (- = toward the robot's right)")
     p.add_argument("--motion", default=str(MOTION))
     p.add_argument("--out")
     p = sub.add_parser("train")
     p.add_argument("--envs", type=int, default=4096)
-    p.add_argument("--iters", type=int, default=1500)
+    p.add_argument("--iters", type=int, default=300, help="per run; continue with --resume")
     p.add_argument("--horizon", type=int, default=24)
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--minibatches", type=int, default=4)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--out", default=str(OUT / "oj_policy.pt"))
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--motion", default=str(MOTION), help="reference motion from demo/video_to_motion.py")
     p = sub.add_parser("play")
     p.add_argument("--policy", default=str(OUT / "oj_policy.pt"))
+    p.add_argument("--motion", default=str(MOTION))
     p.add_argument("--robots", type=int, default=1024)
     p.add_argument("--spacing", type=float, default=1.7)
     p.add_argument("--seconds", type=float, default=16.0)
     p.add_argument("--fps", type=int, default=25)
-    p.add_argument("--train-time", default="2 hours", help="for the end card")
+    p.add_argument("--train-time", default="5 hours", help="for the end card")
+    p.add_argument("--cpu-time", default="about a day", help="the same training on Warp's CPU backend, for the end card")
     p.add_argument("--draft", action="store_true", help="960x540, no supersampling")
     p.add_argument("--out")
     args = ap.parse_args()

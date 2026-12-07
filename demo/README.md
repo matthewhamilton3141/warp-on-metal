@@ -1,5 +1,37 @@
 # Demos
 
+## Orange Justice: 1,024 G1s trained by reinforcement learning on the M4
+
+`demo/orange_justice.py` trains one neural network to dance the Orange Justice on a Unitree G1, then runs it on
+1,024 robots. Nothing is scripted at run time: each G1 is a free body in Newton (XPBD, joint drives, contacts),
+and the network sets its 29 joint targets 50 times a second from what the robot senses. Physics, observations
+and rewards are Warp kernels on the M4 through warp-on-metal; the network trains with PyTorch on the same GPU.
+
+```
+.venv/bin/python demo/video_to_motion.py orange_justice.glb --name oj    # 3D animation (or a video) → demo/out/oj_motion.npz
+.venv/bin/python demo/orange_justice.py preview                          # filmstrip of the reference, no physics
+.venv/bin/python demo/orange_justice.py train                            # 300 iterations → demo/out/oj_policy.pt
+.venv/bin/python demo/orange_justice.py train --resume                   # continue, in chunks
+.venv/bin/python demo/orange_justice.py play                             # 1,024 robots → demo/out/orange_justice.mp4
+```
+
+- **Method:** PPO with DeepMimic-style imitation. Each step is rewarded for matching the reference's joint
+  angles, joint speeds, hand/foot/elbow/knee positions, pelvis pose and spot on the floor. The policy's actions
+  are corrections added to the reference's joint angles. Episodes start at a random point in the dance and end
+  on a fall (pelvis below 0.45 m, tilt past 60°, or 0.6 m off its spot) or after 10 s.
+- **Reference:** `demo/video_to_motion.py` retargets a skinned glTF/GLB animation (Unreal, Mixamo, 3ds Max
+  Biped or Roblox R15 skeletons) or a video (MediaPipe pose) onto the G1 by matching limb directions. A 3D
+  animation tracks much better: video pose estimation makes the wrists mostly noise.
+- **Training:** 4,096 robots, 24 steps per iteration. About 5 hours on the M4 from scratch: 3.4 h on a
+  video-based motion, then 1.3 h on the 3D animation (pose match 0.41 → 0.70; 0 of 1,024 fell in the final
+  video).
+- **Measured (M4, 4,096 robots):** one 20 ms control step takes 62 ms on the GPU vs 510 ms on Warp CPU (8.3×).
+  Per iteration with the network update: 2.5 s vs 13.2 s, so about a day for the same training on the CPU.
+- **Training safety:** runs stop and save if throughput falls below 40% for 5 iterations (a GPU shared with
+  other apps once starved macOS's window server into a panic); a robot whose sim goes NaN counts as fallen and
+  is reset (otherwise it poisons the shared observation normalizer); checkpoints keep Adam's state, because a
+  fresh optimizer's first step on a trained policy has KL ~100 and costs ~400 iterations to recover.
+
 ## 1,024 Unitree G1 humanoids dancing and backflipping in Newton, on the M4 GPU
 
 `demo/humanoids.py` loads the Unitree G1 from Newton's asset library and replicates it 1,024 times. Newton's

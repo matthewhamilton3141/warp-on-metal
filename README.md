@@ -14,7 +14,7 @@ wm.synchronize()
 wm.install()  # opt-in: wp.launch / wp.launch_tiled / wp.zeros / wp.Tape / wp.HashGrid / wp.Mesh with device="metal"
 ```
 
-## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 152 tests)
+## What runs (2026-12-05, M4, all checked against Warp's CPU backend; 154 tests)
 
 | Area | Status |
 |---|---|
@@ -84,3 +84,7 @@ uv pip install --python .venv/bin/python -e ".[test]"
 `warp-lang` is pinned to the release the translator is tested against (1.20.0). Optional: `.[bench]` adds MPS for the reference GEMM number; install Newton for `demo/newton_cloth.py` and its coverage test (skipped without it).
 
 Licensed under Apache-2.0 (see `LICENSE`), like Warp.
+
+### Credits
+
+The Orange Justice reference for `demo/orange_justice.py` is "[Orange justice](https://sketchfab.com/3d-models/orange-justice-31b3596641af4e238c1491c450cc6df5)" by [Coldary](https://sketchfab.com/Coldary), licensed [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/). Only its skeleton's motion is used, retargeted onto the Unitree G1; the model is not included in this repository.
