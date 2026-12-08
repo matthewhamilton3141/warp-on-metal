@@ -61,3 +61,58 @@ def test_vec3_view_with_offset():
 def test_empty_tensor():
     a = ti.from_torch(torch.zeros(0, dtype=torch.float32, device="mps"))
     assert a.shape == (0,)
+
+
+@wp.kernel
+def fill7(y: wp.array(dtype=float)):
+    y[wp.tid()] = 7.0
+
+
+def test_metadata_views_and_empty_do_not_wait():
+    """Describing a tensor, viewing it or allocating an empty one queues no GPU work: no queue waits."""
+    x = torch.zeros(4096, dtype=torch.float32, device="mps")
+    torch.mps.synchronize()
+    wm.launch(fill7, 4096, inputs=[ti.from_torch(x)])
+    assert wm.runtime._stream.busy
+    v = x.reshape(64, 64)[3:5, None, ...].unsqueeze(0).squeeze(0)
+    ti.from_torch(v[0, 0])
+    _ = (x.shape, x.dtype, x.device, x.stride(), x.numel(), x.data_ptr(), x.detach(), x.view(-1, 2), x.unbind(0)[0])
+    torch.empty(16, device="mps"), torch.empty_like(x), x.new_empty(3)
+    assert wm.runtime._stream.busy, "a call that queues no GPU work waited for Metal"
+    assert not ti._torch_dirty, "a call that queues no GPU work was counted as torch work"
+    np.testing.assert_allclose((v * 1.0).cpu().numpy(), 7.0)  # a real read still waits
+
+
+def test_zeros_while_metal_busy_are_zero():
+    """torch.zeros while a launch is in flight: zeroed on Warp's queue after that launch, even when the
+    allocator hands back the memory the launch is still writing."""
+    n = 1 << 20
+    for make in (lambda: torch.zeros(n, device="mps"), lambda: torch.zeros_like(keep),
+                 lambda: keep.new_zeros(n), lambda: torch.zeros(n + 1, dtype=torch.bool, device="mps")):
+        keep = torch.empty(n, device="mps")
+        y = torch.empty(n, device="mps")
+        wm.launch(fill7, n, inputs=[ti.from_torch(y)])
+        del y  # its block may come straight back from the caching allocator
+        z = make()
+        assert not z.any().item()
+
+
+@wp.kernel
+def fill_value(y: wp.array(dtype=float), v: float):
+    y[wp.tid()] = v
+
+
+def test_copying_ops_still_wait():
+    """Advanced indexing and reshape of a non-contiguous tensor copy on torch's queue: they wait for Metal."""
+    x = torch.zeros(8, 8, dtype=torch.float32, device="mps")
+    idx = torch.tensor([1, 3], device="mps")
+    xa = ti.from_torch(x.view(-1))
+    torch.mps.synchronize()
+    wm.launch(fill_value, 64, inputs=[xa, 7.0])
+    picked = x[idx]  # gathers on torch's queue: must run after the launch
+    torch.mps.synchronize()  # run torch's queue now (it commits lazily, which would hide a missing wait)
+    wm.launch(fill_value, 64, inputs=[xa, 9.0])
+    flat = x.t().reshape(-1)  # x.t() is not contiguous, so this copies
+    torch.mps.synchronize()
+    np.testing.assert_allclose(picked.cpu().numpy(), 7.0)
+    np.testing.assert_allclose(flat.cpu().numpy(), 9.0)

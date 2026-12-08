@@ -112,9 +112,67 @@ def _before_metal_encode():
         torch.mps.synchronize()
 
 
+# Calls that queue no GPU work and read no element, so they need no ordering: a tensor's description
+# (shape, strides, pointers), views of it, and uninitialised allocations. from_torch() alone makes six
+# such calls per array; treating them as torch work cost a CPU wait on each queue every time.
+_NO_GPU = frozenset(getattr(torch.Tensor, n) for n in (
+    "data_ptr", "stride", "numel", "untyped_storage", "element_size", "is_contiguous", "__len__", "size",
+    "dim", "ndimension", "nelement", "storage_offset", "get_device", "is_floating_point", "is_complex",
+    "__hash__", "detach", "view", "view_as", "as_strided", "unbind", "unsqueeze", "squeeze", "select",
+    "narrow", "expand", "expand_as", "permute", "transpose", "t", "split", "chunk", "unflatten", "movedim",
+    "new_empty", "new_empty_strided",
+)) | frozenset(getattr(torch, n) for n in (
+    "unbind", "unsqueeze", "squeeze", "select", "narrow", "permute", "transpose", "t", "split", "chunk",
+    "unflatten", "movedim", "empty", "empty_like", "empty_strided",
+)) | {torch._C._set_grad_enabled}
+# reshape / flatten of a contiguous tensor is always a view; of any other tensor it may copy
+_VIEW_IF_CONTIGUOUS = frozenset((torch.Tensor.reshape, torch.reshape, torch.Tensor.flatten, torch.flatten))
+# zeros while Warp work is outstanding: allocate empty and zero it on Warp's queue (see _zeros_on_warp)
+_ZEROS = {torch.zeros: torch.empty, torch.zeros_like: torch.empty_like, torch.Tensor.new_zeros: torch.Tensor.new_empty}
+
+
+def _basic_index(i) -> bool:
+    """t[i] makes a view (no GPU work) for ints, slices, None and Ellipsis, alone or in a tuple."""
+    if type(i) is tuple:
+        return all(_basic_index(j) for j in i)
+    if type(i) is slice:
+        return all(type(b) in (int, type(None)) for b in (i.start, i.stop, i.step))
+    return type(i) is int or i is None or i is Ellipsis
+
+
+def _no_gpu(func, args) -> bool:
+    if func in _NO_GPU or getattr(func, "__name__", None) == "__get__":  # properties: .shape, .dtype, .device, ...
+        return True
+    if func is torch.Tensor.__getitem__:
+        return len(args) == 2 and _basic_index(args[1])
+    if func in _VIEW_IF_CONTIGUOUS:
+        return isinstance(args[0], torch.Tensor) and args[0].is_contiguous()
+    return False
+
+
+def _zeros_on_warp(func, args, kwargs):
+    """torch.zeros & co. while Warp launches are in flight: an empty tensor zeroed on Warp's queue, so
+    neither queue waits. Safe because torch's queue is idle whenever Warp is busy (any torch work would
+    have waited for Warp first), and later torch reads of the tensor wait for Warp as usual.
+    None if the tensor can't be filled that way (not on mps, or a size that isn't whole 4-byte words)."""
+    t = _ZEROS[func](*args, **kwargs)
+    if t.device.type != "mps" or not t.is_contiguous() or t.numel() * t.element_size() % 4:
+        return None
+    if t.numel() and not runtime._gpu_fill(from_torch(t.reshape(-1).view(torch.uint8)), b"\0\0\0\0"):
+        return None
+    return t
+
+
 class _OrderMode(TorchFunctionMode):
     def __torch_function__(self, func, types, args=(), kwargs=None):
         global _torch_dirty
+        kwargs = kwargs or {}
+        if _no_gpu(func, args):
+            return func(*args, **kwargs)
+        if func in _ZEROS and runtime._stream.busy:
+            t = _zeros_on_warp(func, args, kwargs)
+            if t is not None:
+                return t
         if runtime._stream.busy:
             runtime.synchronize()
         _torch_dirty = True
