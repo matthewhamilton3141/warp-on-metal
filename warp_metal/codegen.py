@@ -62,6 +62,12 @@ LOOP_START_RE = re.compile(r"^(\s*)start_(\w+):;", re.M)
 ASSIGN_THREAD_PTR_RE = re.compile(r"^\s+(var_\w+) = (?:\([\w:]+\*\))?&\(*var_", re.M)
 DERIVED_PTR_RE = re.compile(r"^\s+(var_\w+) = wp::indexref\((var_\w+),", re.M)
 CAST_ADDR_OF_LOCAL_RE = re.compile(r"(?<=\s=\s)\(([\w:]+)\*\)&\((?=var_)")
+# A generated function's head, `static CUDA_CALLABLE <ret> <name>(\n    <params>)\n{`, and its by-value
+# struct parameters (Warp names structs `<Name>_<8 hex>`).
+FN_HEAD_RE = re.compile(r"^(static CUDA_CALLABLE [^\n(]*\(\n)(.*?\)\n\{)", re.M | re.S)
+STRUCT_PARAM_RE = re.compile(r"^(\s+)([A-Za-z_]\w*_[0-9a-f]{8}) (var_\w+)([,)])", re.M)
+MUTATING_CALL = r"\w*(?:inplace|assign|atomic)\w*\("
+COMPOUND_ASSIGN = r"\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"
 
 
 def _rewrite_loops(src: str) -> str:
@@ -558,7 +564,62 @@ inline void wpm_fixed_shape(thread array_t<T>& a, int d0, int d1 = 0, int d2 = 0
 """
 
 
-def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
+def _may_write(body: str, var: str) -> bool:
+    """Could this function body change the struct parameter `var`? Conservative: unsure means yes."""
+    body = re.sub(r"//[^\n]*", "", body)  # Warp echoes the Python source in comments
+    body = re.sub(r"\b(var_\w+)->", r"(*\1).", body)
+    use = rf"(?<![\w.]){var}\b"
+    if re.search(rf"{use}(?:\s*\.\s*\w+|\[[^\]]*\])*{COMPOUND_ASSIGN}", body):  # var = .., var.f += ..
+        return True
+    if re.search(rf"{MUTATING_CALL}[^;\n]*{use}", body):  # wp::assign_inplace(var.f, ..), atomics
+        return True
+    if re.search(rf"&\s*\(*\s*{var}\b(?!\s*\)*\s*\.)", body):  # address of the whole struct
+        return True
+    # Warp reads a field through a pointer, `var_0 = &((var).f); ... (*var_0)`: follow every such
+    # pointer (and pointers into what it points at) and allow only reads through it.
+    ptrs, todo = set(), [var]
+    while todo:
+        src = todo.pop()
+        base = rf"\(*\s*{src}\s*\)*" if src == var else rf"\(*\s*\*\s*{src}\s*\)*"
+        for p in re.findall(rf"^\s+(var_\w+) = (?:\([^()]*\))?&\(*{base}\s*\.", body, re.M):
+            if p not in ptrs:
+                ptrs.add(p)
+                todo.append(p)
+    for p in ptrs:
+        rest = re.sub(rf"^\s+(?:[^;\n]*\*\s*)?{p}(?: = \{{\}})?;$", "", body, flags=re.M)  # its declaration
+        rest = re.sub(rf"^\s+{p} = [^;]*;$", "", rest, flags=re.M)  # its definition
+        if re.search(rf"(?<!\*){p}\b", rest.replace(f"(*{p})", "")):  # used other than as (*p)
+            return True
+        if re.search(rf"\(\*{p}\)(?:\s*\.\s*\w+|\[[^\]]*\])*{COMPOUND_ASSIGN}", rest):
+            return True
+        if re.search(rf"{MUTATING_CALL}[^;\n]*\(\*{p}\)", rest):
+            return True
+    return False
+
+
+def _struct_params_by_ref(fn: str) -> str:
+    """Pass a function's struct parameters by reference (`T thread&`) when the function never writes to them.
+
+    Warp passes structs to functions by value and reads their fields through pointers (`&((var).f)`).
+    Apple's compiler then keeps each copy in addressable memory: Newton's ContactWriterData (21 arrays,
+    about 1.2 KB) passed through two writer calls made its narrow-phase kernel spill about 2.5 KB per
+    thread and run at the 192-register ceiling. A reference to the caller's value avoids the copies; a
+    function that writes to its copy keeps the by-value parameter."""
+    m = FN_HEAD_RE.search(fn)
+    if not m:
+        return fn
+    params, body = m.group(2), fn[m.end():]
+
+    def by_ref(p):
+        if _may_write(body, p.group(3)):
+            return p.group(0)
+        return f"{p.group(1)}{p.group(2)}& {p.group(3)}{p.group(4)}"  # `thread` added with other refs below
+
+    new_params = STRUCT_PARAM_RE.sub(by_ref, params)
+    return fn if new_params == params else fn[:m.start(2)] + new_params + fn[m.end(2):]
+
+
+def to_msl(src: str, header: str, struct_refs: bool = True) -> tuple[str, dict[str, list[str]]]:
     """Rewrite Warp's generated CUDA module into MSL. Returns (source, {kernel name: param names})."""
     uses_tiles = "wp::tile_" in src
     uses_fixed = "wp::fixedarray_t<" in src
@@ -624,6 +685,8 @@ def to_msl(src: str, header: str) -> tuple[str, dict[str, list[str]]]:
         gen = (f"{FIXED_MARK}{fx_bytes}\nconstant constexpr ulong WPM_FX_BYTES = {fx_bytes};\n"
                + FIXED_HELPERS + gen)
     gen = "".join(qualify_fn(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
+    if struct_refs:
+        gen = "".join(_struct_params_by_ref(part) for part in re.split(r"(?m)(?<=^\}\n)", gen))
     gen = GEN_REF_RE.sub(r"\1 thread& \2", gen)
     # array_*_slot accessor lambdas always receive array elements: device memory
     gen = gen.replace("[&](auto& _e) -> auto& {", "[&](auto device& _e) -> auto device& {")

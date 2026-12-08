@@ -233,7 +233,8 @@ def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
         hit = _pipelines.get(key)
         if hit is not None and hit[0] is kernel:
             return hit[1]
-    msl, entries = to_msl(cuda_source(kernel, backward=adjoint, block_dim=block_dim), HEADER)
+    cuda = cuda_source(kernel, backward=adjoint, block_dim=block_dim)
+    msl, entries = to_msl(cuda, HEADER)
     suffix = "_cuda_kernel_backward" if adjoint else "_cuda_kernel_forward"
     name = next((n for n in entries if n.startswith(kernel.key + "_") and n.endswith(suffix)), None)
     if name is None:
@@ -243,6 +244,13 @@ def _pipeline(kernel, block_dim=256, adjoint: bool = False) -> _Pipe:
     lib = _libraries.get(digest)
     if lib is None:
         lib, err = dev.newLibraryWithSource_options_error_(msl, _compile_options(), None)
+        if lib is None:  # a struct parameter codegen made a reference can't bind at some call site: by value
+            msl2, entries = to_msl(cuda, HEADER, struct_refs=False)
+            if msl2 != msl:
+                msl, digest = msl2, hashlib.sha1(msl2.encode()).hexdigest()
+                lib = _libraries.get(digest)
+                if lib is None:
+                    lib, err = dev.newLibraryWithSource_options_error_(msl, _compile_options(), None)
         if lib is None:
             raise RuntimeError(f"MSL compile failed for kernel {kernel.key!r}:\n{err.localizedDescription()}")
         _libraries[digest] = lib

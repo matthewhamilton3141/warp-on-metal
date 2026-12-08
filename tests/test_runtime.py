@@ -3,6 +3,7 @@
 Every kernel result is checked against Warp's CPU backend (or numpy where that is the same thing).
 """
 import gc
+import re
 
 import numpy as np
 import pytest
@@ -10,6 +11,7 @@ import warp as wp
 
 import warp_metal as wm
 from warp_metal import runtime as rt
+from warp_metal.codegen import cuda_source, to_msl
 
 
 # ---------------------------------------------------------------- kernels
@@ -85,6 +87,24 @@ def step_state(s: State, dt: float):
 def step_world(w: World):
     i = wp.tid()
     w.state.pos[i] = w.state.pos[i] * w.mass[i]
+
+
+@wp.func
+def _state_drift(s: State, i: int) -> wp.vec3:  # reads only: codegen passes `s` by reference
+    return s.vel[i] * s.params.k + s.params.offset
+
+
+@wp.func
+def _bump_k(s: State, dk: float) -> float:  # writes its own copy: must stay by value
+    s.params.k = s.params.k + dk
+    return s.params.k
+
+
+@wp.kernel
+def struct_param_refs(s: State, out: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    bumped = _bump_k(s, 10.0)
+    out[i] = _state_drift(s, i) + wp.vec3(bumped, s.params.k, 0.0)
 
 
 @wp.kernel
@@ -228,6 +248,22 @@ def test_struct_does_not_mutate_warp_descriptor():
     wm.launch(step_state, n, [s, 1.0])  # second launch would fail if the cached ctype had GPU addresses
     assert s.pos.ptr == before
     assert (s.pos.numpy() == 2).all()
+
+
+def test_struct_params_by_reference_only_when_read_only():
+    n = 64
+    pos, vel = rng.random((n, 3), dtype=np.float32), rng.random((n, 3), dtype=np.float32)
+    sc, sm = _state(cpu, pos, vel, 2.0, (0.1, 0.2, 0.3)), _state(wm.from_numpy, pos, vel, 2.0, (0.1, 0.2, 0.3))
+    oc, om = wp.zeros(n, dtype=wp.vec3, device="cpu"), wm.zeros(n, wp.vec3)
+    wp.launch(struct_param_refs, dim=n, inputs=[sc, oc], device="cpu")
+    wm.launch(struct_param_refs, n, [sm, om])
+    np.testing.assert_allclose(om.numpy(), oc.numpy(), rtol=1e-6)
+    # _bump_k changed its own copy (k + 10 = 12), not the caller's struct (k stays 2)
+    np.testing.assert_allclose(om.numpy()[:, 0], vel[:, 0] * 2.0 + 0.1 + 12.0, rtol=1e-6)
+    np.testing.assert_allclose(om.numpy()[:, 1], vel[:, 1] * 2.0 + 0.2 + 2.0, rtol=1e-6)
+    msl, _ = to_msl(cuda_source(struct_param_refs), rt.HEADER)
+    sig = lambda fn: re.search(rf" {fn}_\d+\(\n\s+(.*?),", msl).group(1)
+    assert "thread&" in sig("_state_drift") and "thread&" not in sig("_bump_k")
 
 
 @pytest.mark.parametrize("sl", [slice(1, None), slice(None, None, 2), slice(3, 50, 3), slice(None, -5)])
