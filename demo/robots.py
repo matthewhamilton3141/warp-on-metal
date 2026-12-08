@@ -314,6 +314,7 @@ class Field:
         if on_metal:
             nm.to_metal(ex, ex.model, ex.state_0, ex.state_1, ex.control, ex.contacts, ex.collision_pipeline,
                         ex.solver, ex.contact_state)
+            nm.size_narrow_phase_for_gpu(ex.collision_pipeline)
         self.base = wp.clone(ex.control.joint_target_q) if not on_metal else wm.clone(ex.control.joint_target_q)
         self.dev = None if on_metal else "cpu"
 

@@ -104,6 +104,25 @@ def to_metal(*roots, memo: dict | None = None, max_depth: int = 4) -> dict:
     return memo
 
 
+def size_narrow_phase_for_gpu(pipeline, block_dim: int = 128) -> bool:
+    """Give the narrow phase GPU-sized launches: one thread per candidate pair, `block_dim` per group.
+
+    Newton sizes NarrowPhase from the device the model is built on. Built on the CPU, that is 256 threads
+    in groups of one, so on the GPU each thread walks ~64 pairs in turn and 31 of every 32 SIMD lanes
+    idle. The primitive and convex kernels grid-stride and read wp.block_dim(), so the contacts are the
+    same at any size. Mesh, heightfield, hydroelastic and group-reduction paths have tile launches with
+    their own fixed sizes: a pipeline that uses any of them is left as built (returns False).
+    """
+    nph = pipeline.narrow_phase
+    if (nph.has_meshes or nph.has_heightfields or nph.hydroelastic_sdf is not None
+            or nph._group_reduction is not None):
+        return False
+    threads = -(-pipeline.shape_pairs_max // block_dim) * block_dim
+    nph.block_dim = nph.split_convex_block_dim = block_dim
+    nph.total_num_threads = nph.split_convex_total_num_threads = threads
+    return True
+
+
 def _arrays(values):
     for v in values:
         if isinstance(v, wp.array):
