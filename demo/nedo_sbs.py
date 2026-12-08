@@ -4,7 +4,7 @@
         --left-label "Apple M4 · warp-on-metal" --right-label "RTX A6000 · NeDO's own CUDA code"
 
 Writes OUT_RUN/frames/f_%05d.png: each frame is cropped to the action, the pair sits under a light band
-that holds the caption and the two labels.
+that holds the caption; each side is labelled in a pill.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from robots import _font, _text  # noqa: E402
@@ -36,8 +36,9 @@ def main():
     ap.add_argument("--right-frames", default=":")
     ap.add_argument("--left-label", required=True)
     ap.add_argument("--right-label", required=True)
-    ap.add_argument("--crop", type=int, nargs=4, default=(560, 40, 1720, 980), help="x0 y0 x1 y1 of each frame")
+    ap.add_argument("--crop", type=int, nargs=4, default=(600, 0, 1720, 1080), help="x0 y0 x1 y1 of each frame")
     ap.add_argument("--size", type=int, nargs=2, default=(1920, 1080))
+    ap.add_argument("--badge", default="", help="small text at the top right of the band, e.g. '2x speed'")
     args = ap.parse_args()
 
     L, R = frames(args.left, args.left_frames), frames(args.right, args.right_frames)
@@ -50,6 +51,14 @@ def main():
     ph = round((y1 - y0) * pw / (x1 - x0))
     top = H - ph
     font = _font(30, True)
+    f_badge = _font(26, True)
+
+    def pill(img, xy, text, f):
+        d = ImageDraw.Draw(img)
+        x, y = xy
+        l, t, r, b = d.textbbox((0, 0), text, font=f)
+        d.rounded_rectangle((x, y, x + r - l + 32, y + b - t + 22), radius=(b - t + 22) // 2, fill=28)
+        d.text((x + 16 - l, y + 11 - t), text, font=f, fill=242)
     out = args.out / "frames"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
@@ -59,7 +68,9 @@ def main():
             img.paste(Image.open(p).convert("L").crop((x0, y0, x1, y1)).resize((pw, ph), Image.LANCZOS), (k * pw, top))
         img.paste(PAGE, (pw - 4, top, pw + 4, H))  # a thin gap between the two
         for k, label in enumerate((args.left_label, args.right_label)):
-            _text(img, (k * pw + pw // 2, top - 46), label, font, 40, "ma")
+            pill(img, (k * pw + 24, top + 22), label, font)
+        if args.badge:
+            _text(img, (W - 60, 62), args.badge, f_badge, 110, "ra")
         img.save(out / f"f_{i:05d}.png")
     print(out, n, "frames")
 

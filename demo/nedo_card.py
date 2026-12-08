@@ -76,8 +76,10 @@ def main():
                                   .round().astype(np.uint8), "L")
         if i < len(groups):
             _text(img, (int(60 * sc), int(50 * sc)), args.title, f_big, 20)
-            _text(img, (int(60 * sc), int(112 * sc)), args.line2, f_mid, 60)
-            _text(img, (int(60 * sc), int(160 * sc)), args.line3, f_small, 90)
+            if args.line2:
+                _text(img, (int(60 * sc), int(112 * sc)), args.line2, f_mid, 60)
+            if args.line3:
+                _text(img, (int(60 * sc), int(160 * sc)), args.line3, f_small, 90)
         else:
             k = i - len(groups)
             a = _ease(k / (0.6 * args.fps))
