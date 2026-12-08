@@ -52,7 +52,7 @@ Host cost per launch: 3.8 µs encode, 4.3 µs end to end.
 
 ## NeDO (neural cloth) on the M4
 
-[NeDO](https://github.com/zhojyu/nedo) (Zhou, Zhou, Cao, Macklin, Chen) is PyTorch + Warp + Triton on CUDA. `demo/nedo_metal.py` runs it on the Mac GPU without editing its source: torch runs on `mps`, and NeDO's Warp kernels run on Metal over the same buffers through `warp_metal.torch_interop` (zero-copy; the two command queues are ordered automatically). The CUDA-only parts are swapped at the boundary: its Triton spatial-hash kernels are re-written as Warp kernels, its fused Triton network falls back to NeDO's own PyTorch network, and CUDA graphs are off.
+[NeDO](https://github.com/zhojyu/nedo) (Zhou, Zhou, Cao, Macklin, Chen) is PyTorch + Warp + Triton on CUDA. `demo/nedo_metal.py` runs it on the Mac GPU without editing its source: torch runs on `mps`, and NeDO's Warp kernels run on Metal over the same buffers through `warp_metal.torch_interop` (zero-copy; Warp encodes into PyTorch's own command queue, so a hand-off between the two is a commit, not a CPU wait). The CUDA-only parts are swapped at the boundary: its Triton spatial-hash kernels are re-written as Warp kernels, its fused Triton network falls back to NeDO's own PyTorch network, and CUDA graphs are off.
 
 ```sh
 uv pip install --python .venv/bin/python torch scipy pyyaml trimesh
@@ -78,7 +78,7 @@ git clone https://github.com/zhojyu/nedo demo/out/nedo/nedo   # then unpack NeDO
 | `warp_metal/codegen.py` | Warp's generated CUDA → MSL (`cuda_source`, `to_msl`) |
 | `warp_metal/tiles.py` | tile headers → MSL, threadgroup arena, simdgroup matmul, sort |
 | `warp_metal/geometry.py` | Metal-backed `HashGrid`, `Mesh`, `Bvh` |
-| `warp_metal/torch_interop.py` | `from_torch` for `mps` tensors, ordering between torch's and warp_metal's queues |
+| `warp_metal/torch_interop.py` | `from_torch` for `mps` tensors; orders torch's and warp_metal's GPU work, on PyTorch's own command queue via `mps_bridge.mm` |
 | `warp_metal/runtime.py` | device, zero-copy memory, compile cache, `launch`, `launch_tiled`, Tape, `install()` |
 | `warp_metal/metal_atomics.h` | Metal implementations of Warp's scalar atomics |
 | `tests/` | pytest; every kernel checked against Warp's CPU backend |

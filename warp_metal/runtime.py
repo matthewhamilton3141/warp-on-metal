@@ -436,6 +436,7 @@ def resident_count(obj) -> int:
 
 # ---------------------------------------------------------------- command stream
 _pre_encode_hooks: list = []  # called before anything is encoded (another queue's work to order after)
+_sync_all_hooks: list = []  # called by synchronize_all(): wait for other queues writing shared memory
 
 
 class _Stream:
@@ -447,6 +448,7 @@ class _Stream:
         self.keep: list = []  # objects that must outlive the open command buffer
         self.inflight: list[tuple[object, list]] = []  # committed, not yet waited: (cb, keep)
         self.last_pso = None
+        self.queue = queue  # where command buffers go; torch_interop may share PyTorch's (use_queue)
 
     @property
     def busy(self) -> bool:
@@ -456,7 +458,7 @@ class _Stream:
         for hook in _pre_encode_hooks:  # e.g. torch_interop: wait for torch's queue first
             hook()
         if self.enc is None:
-            self.cb = queue.commandBuffer()
+            self.cb = self.queue.commandBuffer()
             self.enc = self.cb.computeCommandEncoder()  # serial dispatch type
             self.dispatches = 0
             self.resident = set()
@@ -504,9 +506,18 @@ def synchronize_all() -> None:
     """synchronize(), and first wait for any other queue writing the same memory (torch_interop).
 
     For host code (Warp's CPU BVH builder/refit) that reads buffers another queue may still be writing."""
-    for hook in _pre_encode_hooks:
+    for hook in _sync_all_hooks:
         hook()
     synchronize()
+
+
+def use_queue(q=None) -> None:
+    """Encode future launches into command queue `q` (None: warp_metal's own). Waits for pending work first.
+
+    Command buffers on one queue run in commit order, so sharing another library's queue (torch_interop
+    shares PyTorch's) orders the two by committing, with no CPU wait."""
+    synchronize()
+    _stream.queue = queue if q is None else q
 
 
 class _RawView:

@@ -23,10 +23,13 @@ def lift(p: wp.array(dtype=wp.vec3), dy: float):
     p[i] = p[i] + wp.vec3(0.0, dy, 0.0)
 
 
-@pytest.fixture(autouse=True)
-def ordered():
-    ti.enable()
-    yield
+@pytest.fixture(autouse=True, params=["shared_queue", "cpu_waits"])
+def ordered(request):
+    """Every test runs both ways: Warp on PyTorch's queue (the default) and on its own, ordered by waits."""
+    shared = request.param == "shared_queue"
+    ti.enable(shared_queue=shared)
+    assert (ti._shared is not None) == shared, "the PyTorch queue bridge did not load"
+    yield shared
     ti.disable()
 
 
@@ -116,3 +119,38 @@ def test_copying_ops_still_wait():
     torch.mps.synchronize()
     np.testing.assert_allclose(picked.cpu().numpy(), 7.0)
     np.testing.assert_allclose(flat.cpu().numpy(), 9.0)
+
+
+def test_shared_queue_hand_offs_do_not_wait(ordered, monkeypatch):
+    """On PyTorch's queue, alternating torch ops and launches commits instead of waiting, and stays ordered."""
+    if not ordered:
+        pytest.skip("shared queue only")
+    waits = []
+    monkeypatch.setattr(torch.mps, "synchronize", lambda: waits.append("torch"))
+    monkeypatch.setattr(wm.runtime, "synchronize", lambda: waits.append("warp"))
+    x = torch.zeros(4096, dtype=torch.float32, device="mps")
+    y = torch.zeros(4096, dtype=torch.float32, device="mps")
+    xa, ya = ti.from_torch(x), ti.from_torch(y)
+    for k in range(20):
+        x.add_(1.0)  # torch: x = k + 1
+        wm.launch(axpy, 4096, inputs=[1.0, xa, ya])  # Warp: y += x
+        y.mul_(0.5)  # torch reads Warp's result
+    assert not waits, waits
+    monkeypatch.undo()
+    expect = 0.0
+    for k in range(20):
+        expect = (expect + k + 1) * 0.5
+    np.testing.assert_allclose(y.cpu().numpy(), expect, rtol=1e-6)
+
+
+def test_synchronize_all_waits_for_torch():
+    """Host code after synchronize_all() (Warp's CPU BVH refit) sees torch's writes, which no launch followed."""
+    n = 1 << 22
+    x = torch.zeros(n, dtype=torch.float32, device="mps")
+    xa = ti.from_torch(x)
+    torch.mps.synchronize()
+    for k in range(1, 6):
+        x.add_(1.0).mul_(2.0)  # queued on torch's side only
+        wm.runtime.synchronize_all()
+        host = wm.runtime._np_view(xa)
+        assert host[0] == host[-1] == float(2 ** (k + 1) - 2), (k, host[0], host[-1])
